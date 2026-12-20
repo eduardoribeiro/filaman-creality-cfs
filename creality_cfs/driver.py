@@ -77,7 +77,7 @@ class Driver(BaseDriver):
     ):
         super().__init__(printer_id, config, emitter)
         self._moonraker_url = str(config.get("moonraker_url", "")).rstrip("/")
-        self._enable_ws_writeback = bool(config.get("enable_ws_writeback", True))
+        self._enable_ws_writeback = bool(config.get("enable_ws_writeback", False))
         self._ws_port = int(config.get("ws_port") or 9999)
         self._poll_interval = max(2, int(config.get("poll_interval_seconds", 5)))
         self._timeout = max(2, int(config.get("request_timeout_seconds", 10)))
