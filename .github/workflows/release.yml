@@ -44,7 +44,7 @@ jobs:
           set -euo pipefail
           VERSION=$(python scripts/next_version.py)
           if [ "${{ inputs.dev }}" = "true" ]; then
-            BASE="${VERSION:-$(python -c "import json;print(json.load(open('creality_cfs/plugin.json'))['version'])")}"
+            BASE="${VERSION:-$(python scripts/next_version.py --current)}"
             N=$(git tag --list "${PLUGIN_KEY}-v${BASE}-dev.*" | wc -l)
             VERSION="${BASE}-dev.$((N + 1))"
           fi

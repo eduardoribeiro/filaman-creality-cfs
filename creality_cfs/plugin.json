@@ -3,7 +3,7 @@
   "name": "Creality (Moonraker / CFS)",
   "driver_key": "creality_cfs",
   "plugin_type": "driver",
-  "version": "0.4.0",
+  "version": "0.0.0-dev",
   "description": "Universal Moonraker + Creality WS (port 9999) driver for Creality Klipper printers (K1, K1C, K1 Max, K2, SparkX i7, Hi, Ender-3 V3). Auto-detects single-toolhead printers and chained CFS boxes (T1-T4) with live telemetry, automatic consumption tracking, and two-way CFS touchscreen write-back.",
   "author": "Eduardo Ribeiro",
   "license": "MIT",

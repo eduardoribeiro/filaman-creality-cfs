@@ -39,8 +39,8 @@ touching `creality_cfs/` since the last `creality_cfs-vX.Y.Z` tag:
 | `docs:` `chore:` `ci:` `test:` `style:` | no release |
 
 Use **squash merge with the PR title as commit message**; CI enforces a Conventional Commit PR title.
-Git tags are the source of truth: the version in `creality_cfs/plugin.json` is stamped into the release ZIP at build
-time and is only a baseline in the repo. A manual run with *dev* ticked publishes a `-dev.N` prerelease.
+Git tags are the source of truth: `creality_cfs/plugin.json` carries the placeholder `0.0.0-dev`; the real version is stamped into the release ZIP at build
+time. The first release uses `initial_version` from `catalog.json`. A manual run with *dev* ticked publishes a `-dev.N` prerelease.
 
 ## Roadmap
 See [docs/roadmap.md](docs/roadmap.md). Catalog submission: [SUBMITTING.md](SUBMITTING.md).

@@ -72,14 +72,22 @@ def commits_since(tag: str, target: str) -> list[str]:
     return [c.strip() for c in raw.split("\x00") if c.strip()]
 
 
+def initial_version() -> str:
+    """Baseline for the very first release, from catalog.json (not plugin.json)."""
+    return json.loads((ROOT / "catalog.json").read_text())["initial_version"]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default="HEAD")
+    ap.add_argument("--current", action="store_true", help="print the latest released version")
     args = ap.parse_args()
     tag = last_tag()
+    if args.current:
+        print(tag.removeprefix(f"{PLUGIN_KEY}-v") if tag else initial_version())
+        return 0
     if tag is None:
-        manifest = json.loads((ROOT / PLUGIN_KEY / "plugin.json").read_text())
-        print(manifest["version"])
+        print(initial_version())  # first release: published as-is
         return 0
     level = classify(commits_since(tag, args.target))
     if level:

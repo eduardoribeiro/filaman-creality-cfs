@@ -37,6 +37,10 @@ class ManifestTests(unittest.TestCase):
             self.assertIsInstance(dep, str)
             self.assertFalse(re.search(r"(://|\.whl|\.zip|\.tar)", dep), dep)
 
+    def test_source_version_is_placeholder(self):
+        # Real versions are stamped at release time from git tags (scripts/build_zip.py).
+        self.assertEqual(self.manifest["version"], "0.0.0-dev")
+
     def test_catalog_metadata(self):
         self.assertTrue(self.manifest.get("license"))
         self.assertTrue(self.manifest.get("homepage"))

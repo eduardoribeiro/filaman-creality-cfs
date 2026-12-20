@@ -46,12 +46,14 @@ def main() -> None:
         if label in buckets:
             lines += [f"### {label}", *[f"- {d}" for d in buckets[label]], ""]
     url = f"{a.repo_url}/releases/download/{PLUGIN_KEY}-v{a.version}/{PLUGIN_KEY}-{a.version}.zip"
+    catalog = json.loads((ROOT / "catalog.json").read_text())
     entry = {
         "plugin_key": PLUGIN_KEY, "name": manifest["name"], "description": manifest["description"],
         "publisher": manifest["author"], "repository_url": a.repo_url, "version": a.version,
+        "min_filaman_version": catalog.get("min_filaman_version") or "TODO",
         "github_release_url": url, "sha256": a.sha256,
     }
-    lines += ["### Catalog entry", "", "_Add `min_filaman_version` before submitting._", "", f"SHA-256: `{a.sha256}`", "", "```json",
+    lines += ["### Catalog entry", "", f"SHA-256: `{a.sha256}`", "", "```json",
               json.dumps(entry, indent=2, ensure_ascii=False), "```", ""]
     Path(a.output).write_text("\n".join(lines), encoding="utf-8")
 
