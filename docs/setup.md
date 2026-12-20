@@ -20,3 +20,13 @@
 
 ## How consumption works
 `print_stats.filament_used` (mm) is polled; deltas are accumulated and booked in ≥5 mm chunks (and at job end) to the spool in the active slot, converted to grams with the filament's diameter/density.
+
+## Tested hardware
+| Printer | Setup | Status |
+|---|---|---|
+| Creality K1 | single toolhead, no CFS | tested |
+| Creality K2 | two chained CFS | tested |
+| Creality SparkX i7 | one CFS Lite | tested |
+| K1C, K1 Max, Hi, Ender-3 V3 | – | not tested; inferred from published Moonraker/Klipper output |
+
+CFS touchscreen write-back (`enable_ws_writeback`) is experimental and untested on all of the above.
