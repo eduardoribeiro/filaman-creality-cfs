@@ -18,7 +18,7 @@ Submit via the plugin submission issue form (or a PR to `plugin-catalog/catalog-
 - **Publisher:** Eduardo Ribeiro   **License:** MIT
 - **Description:** Universal Moonraker + Creality WS (port 9999) driver for Creality Klipper printers with live CFS telemetry, automatic consumption tracking and experimental (off by default) touchscreen write-back.
 - **Setup requirements:** Moonraker reachable from FilaMan; optional port 9999 for write-back; `aiohttp` (installed by FilaMan).
-- **Tested on real hardware:** K1 (single toolhead, no CFS), K2 (two chained CFS), SparkX i7 (one CFS Lite). Other listed models are are inferred from published Moonraker/Klipper output and untested. CFS write-back is experimental and untested; off by default (`enable_ws_writeback`).
+- **Tested on real hardware:** K1 (single toolhead, no CFS), K2 (two chained CFS), SparkX i7 (one CFS Lite). Other listed models are inferred from published Moonraker/Klipper output and untested. CFS write-back is experimental and untested; off by default (`enable_ws_writeback`).
 - **Min FilaMan version:** 3.14.0   **Tested versions:** 3.14.0
 
 ## Catalog entry template
