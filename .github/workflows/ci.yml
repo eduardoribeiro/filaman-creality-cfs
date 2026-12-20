@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned FilaMan backend used as the test runtime. Bump deliberately.
+  FILAMAN_REF: 967f086896de4b87d5b7d57d3f7766dac9937566
+
+jobs:
+  pr-title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a Conventional Commit PR title (squash-merge title drives the release)
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! echo "$TITLE" | grep -Eq '^(feat|fix|perf|refactor|docs|chore|ci|test|style|build|revert)(\([^)]+\))?!?: .+'; then
+            echo "::error::PR title must follow Conventional Commits, e.g. 'fix(driver): handle empty CFS slot'"
+            exit 1
+          fi
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Fire-Devils/filaman-system
+          ref: ${{ env.FILAMAN_REF }}
+          path: .filaman-system
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .filaman-system/backend/pyproject.toml
+
+      - name: Install test runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".filaman-system/backend[dev]" "aiohttp>=3.9.0,<4" ruff
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Tests (driver + manifest + FilaMan installer validation)
+        env:
+          PYTHONPATH: .filaman-system/backend:.
+        run: python -m unittest discover -s tests -v
