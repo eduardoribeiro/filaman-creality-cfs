@@ -8,6 +8,7 @@
   "author": "Eduardo Ribeiro",
   "license": "MIT",
   "homepage": "https://github.com/eduardoribeiro/filaman-creality-cfs",
+  "icon": "icon.svg",
   "dependencies": [
     "aiohttp>=3.9.0,<4"
   ],

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_zip import build  # noqa: E402
 
-ALLOWED = {".py", ".json", ".md", ".txt", ".cfg", ".ini", ".yaml", ".yml", ".toml", ".html"}
+ALLOWED = {".py", ".json", ".md", ".txt", ".cfg", ".ini", ".yaml", ".yml", ".toml", ".html", ".svg"}
 REQUIRED = {"plugin_key", "name", "version", "description", "author"}
 
 
@@ -40,6 +40,21 @@ class ManifestTests(unittest.TestCase):
     def test_source_version_is_placeholder(self):
         # Real versions are stamped at release time from git tags (scripts/build_zip.py).
         self.assertEqual(self.manifest["version"], "0.0.0-dev")
+
+    def test_icon_declared_and_small(self):
+        icon = ROOT / "creality_cfs" / self.manifest["icon"]
+        self.assertTrue(icon.is_file())
+        self.assertLessEqual(icon.stat().st_size, 4096)
+        text = icon.read_text(encoding="utf-8")
+        self.assertIn("currentColor", text)
+        for bad in ("<style", "<script", "href", "<!--", "<!DOCTYPE", "Gradient", "<filter", "<image"):
+            self.assertNotIn(bad, text)
+
+    @unittest.skipUnless(importlib.util.find_spec("app") is not None, "FilaMan backend not on PYTHONPATH")
+    def test_icon_passes_filaman_validator(self):
+        from app.services.plugin_icon_service import read_plugin_icon
+
+        read_plugin_icon(ROOT / "creality_cfs", self.manifest["icon"], max_bytes=4096)
 
     def test_catalog_metadata(self):
         self.assertTrue(self.manifest.get("license"))
