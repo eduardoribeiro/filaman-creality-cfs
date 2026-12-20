@@ -65,5 +65,23 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(d._detect_active_slot_index({"T1": {"state": "connect", "filament": "1B"}}), "0-1")
 
 
+
+@unittest.skipUnless(HAVE_APP, "FilaMan backend not on PYTHONPATH")
+class WritebackDefaultTests(unittest.TestCase):
+    def test_experimental_writeback_is_off_by_default(self):
+        import json
+
+        from creality_cfs.driver import Driver
+
+        d = Driver(1, {"moonraker_url": "http://printer:7125"}, lambda e: None)
+        self.assertFalse(d._enable_ws_writeback)
+        d = Driver(1, {"moonraker_url": "http://printer:7125", "enable_ws_writeback": True}, lambda e: None)
+        self.assertTrue(d._enable_ws_writeback)
+        schema = json.loads((Path(__file__).resolve().parent.parent / "creality_cfs" / "plugin.json").read_text())
+        field = schema["config_schema"]["properties"]["enable_ws_writeback"]
+        self.assertIs(field["default"], False)
+        self.assertIn("Experimental", field["title"])
+
+
 if __name__ == "__main__":
     unittest.main()

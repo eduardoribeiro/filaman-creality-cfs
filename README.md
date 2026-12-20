@@ -6,7 +6,7 @@ A [FilaMan](https://github.com/Fire-Devils/filaman-system) **driver plugin** for
 - Auto-detects single-toolhead printers and chained CFS boxes (T1–T4, plus external spool)
 - Live slot telemetry (material, colour, humidity, temperature)
 - Automatic filament consumption tracking booked against the assigned spool
-- Two-way sync: spools assigned in FilaMan are pushed to the CFS touchscreen
+- **Experimental, off by default:** push spools assigned in FilaMan to the CFS touchscreen (enable `enable_ws_writeback` in the printer config; not yet tested on real hardware)
 
 ## Install
 1. Download `creality_cfs-<version>.zip` from the [latest release](../../releases/latest).

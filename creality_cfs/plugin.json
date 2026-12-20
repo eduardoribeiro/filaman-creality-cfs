@@ -21,9 +21,9 @@
       },
       "enable_ws_writeback": {
         "type": "boolean",
-        "title": "Sync Assigned Spools to CFS Touchscreen (Port 9999)",
-        "description": "Push material, color, brand, and temps to the printer's CFS over ws://<host>:9999 when assigning a spool in FilaMan.",
-        "default": true
+        "title": "[Experimental] Sync Assigned Spools to CFS Touchscreen (Port 9999)",
+        "description": "EXPERIMENTAL and untested on real hardware. When enabled, material, color, brand, and temps are pushed to the printer's CFS over ws://<host>:9999 whenever a spool is assigned in FilaMan. Off by default; requires a CFS and port 9999 reachable.",
+        "default": false
       },
       "ws_port": {
         "type": "integer",
