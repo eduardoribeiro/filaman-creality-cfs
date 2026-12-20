@@ -1,0 +1,645 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import json
+import logging
+import math
+from typing import Any, Callable
+from urllib.parse import quote, urlparse
+
+import aiohttp
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from app.core.database import async_session_maker
+from app.models import Filament, PrinterSlot, Spool
+from app.plugins.base import BaseDriver
+from app.services.spool_service import SpoolService
+
+logger = logging.getLogger(__name__)
+
+CREALITY_MATERIAL_MAP: dict[str, str] = {
+    "000001": "PLA",
+    "000002": "PLA+",
+    "000003": "ABS",
+    "000004": "PETG",
+    "000005": "TPU",
+    "000006": "ASA",
+    "000007": "PA-CF",
+    "000008": "PLA-CF",
+    "000009": "PETG-CF",
+}
+
+SLOT_LETTERS = ("A", "B", "C", "D")
+ACTIVE_PRINT_STATES = frozenset({"printing", "paused"})
+MIN_BOOK_DELTA_MM = 5.0
+
+
+def _parse_creality_color(raw: Any) -> str:
+    """Convert Creality's 7-char '0ffffff' color string to 'FFFFFF'."""
+    if not raw or str(raw) in ("-1", "None", "none", ""):
+        return ""
+    s = str(raw).strip().lstrip("#")
+    if len(s) == 7 and s.startswith("0"):
+        s = s[1:]
+    return s.upper() if len(s) == 6 else ""
+
+
+def _parse_creality_material(raw: Any) -> str:
+    if not raw or str(raw) in ("-1", "None", "none", ""):
+        return ""
+    code = str(raw).strip()
+    return CREALITY_MATERIAL_MAP.get(code, code)
+
+
+def _to_number(raw: Any) -> float | None:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _mm_to_grams(length_mm: float, diameter_mm: float, density_g_cm3: float) -> float:
+    radius_mm = diameter_mm / 2.0
+    volume_cm3 = math.pi * (radius_mm ** 2) * length_mm / 1000.0
+    return volume_cm3 * density_g_cm3
+
+
+class Driver(BaseDriver):
+    driver_key = "creality_cfs"
+
+    def __init__(
+        self,
+        printer_id: int,
+        config: dict[str, Any],
+        emitter: Callable[[dict[str, Any]], None],
+    ):
+        super().__init__(printer_id, config, emitter)
+        self._moonraker_url = str(config.get("moonraker_url", "")).rstrip("/")
+        self._enable_ws_writeback = bool(config.get("enable_ws_writeback", True))
+        self._ws_port = int(config.get("ws_port") or 9999)
+        self._poll_interval = max(2, int(config.get("poll_interval_seconds", 5)))
+        self._timeout = max(2, int(config.get("request_timeout_seconds", 10)))
+        self._default_density = float(config.get("default_density_g_cm3") or 1.24)
+        self._default_diameter = float(config.get("default_diameter_mm") or 1.75)
+
+        self._connected = False
+        self._session: aiohttp.ClientSession | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+
+        self._discovered_objects: set[str] | None = None
+        self._sensor_objects: list[str] = []
+
+        self._slots: list[dict[str, Any]] = []
+        self._ams_units: list[dict[str, Any]] = []
+        self._has_cfs = False
+        self._slot_spools: dict[str, int] = {}
+        self._slot_meta: dict[str, dict[str, str]] = {}
+        self._active_spool_id: int | None = None
+
+        # Print job & filament consumption tracking
+        self._print_state: str = "standby"
+        self._print_filename: str = ""
+        self._last_filament_used_mm: float | None = None
+        self._pending_mm: float = 0.0
+
+    def validate_config(self) -> None:
+        if not self._moonraker_url.startswith(("http://", "https://")):
+            raise ValueError("moonraker_url must start with http:// or https://")
+
+    @property
+    def _printer_host(self) -> str:
+        parsed = urlparse(self._moonraker_url)
+        return parsed.hostname or ""
+
+    async def start(self) -> None:
+        self.validate_config()
+        if self._running:
+            return
+        self._running = True
+        timeout = aiohttp.ClientTimeout(total=self._timeout)
+        self._session = aiohttp.ClientSession(timeout=timeout)
+        await self._restore_assignments_from_db()
+        await self._poll_once()
+        self._poll_task = asyncio.create_task(self._poll_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._poll_task:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None
+        if self._session:
+            await self._session.close()
+            self._session = None
+        self._connected = False
+        self._discovered_objects = None
+
+    async def _restore_assignments_from_db(self) -> None:
+        """Reload existing slot -> spool assignments from FilaMan DB on startup."""
+        try:
+            async with async_session_maker() as db:
+                result = await db.execute(
+                    select(PrinterSlot)
+                    .where(
+                        PrinterSlot.printer_id == self.printer_id,
+                        PrinterSlot.is_active.is_(True),
+                    )
+                    .options(selectinload(PrinterSlot.assignment))
+                )
+                for db_slot in result.scalars().all():
+                    assignment = db_slot.assignment
+                    if not assignment or not assignment.spool_id:
+                        continue
+                    slot_idx = None
+                    if isinstance(db_slot.custom_fields, dict):
+                        slot_idx = db_slot.custom_fields.get("slot_index")
+                    if not slot_idx:
+                        if db_slot.slot_no >= 1000:
+                            slot_idx = f"255-{db_slot.slot_no - 1000}"
+                        else:
+                            slot_idx = f"{db_slot.slot_no // 4}-{db_slot.slot_no % 4}"
+                    self._slot_spools[str(slot_idx)] = int(assignment.spool_id)
+                    if self._active_spool_id is None:
+                        self._active_spool_id = int(assignment.spool_id)
+        except Exception as exc:
+            logger.warning(
+                "creality_cfs printer %s failed to restore slot assignments: %s",
+                self.printer_id,
+                exc,
+            )
+
+    async def _poll_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(self._poll_interval)
+            if not self._running:
+                break
+            await self._poll_once()
+
+    async def _discover_objects(self) -> None:
+        if not self._session:
+            return
+        url = f"{self._moonraker_url}/printer/objects/list"
+        async with self._session.get(url) as resp:
+            resp.raise_for_status()
+            payload = await resp.json()
+        objects = payload.get("result", {}).get("objects", []) or []
+        self._discovered_objects = set(objects)
+        self._sensor_objects = [
+            obj
+            for obj in objects
+            if obj.startswith(("filament_switch_sensor ", "filament_motion_sensor "))
+        ]
+
+    async def _poll_once(self) -> None:
+        if not self._session:
+            return
+        try:
+            if self._discovered_objects is None:
+                await self._discover_objects()
+
+            query_objs: list[str] = []
+            if self._discovered_objects:
+                for candidate in ("box", "filament_rack", "print_stats"):
+                    if candidate in self._discovered_objects:
+                        query_objs.append(candidate)
+                query_objs.extend(self._sensor_objects)
+
+            status: dict[str, Any] = {}
+            if query_objs:
+                qs = "&".join(quote(obj, safe="") for obj in query_objs)
+                url = f"{self._moonraker_url}/printer/objects/query?{qs}"
+                async with self._session.get(url) as resp:
+                    resp.raise_for_status()
+                    payload = await resp.json()
+                status = payload.get("result", {}).get("status", {}) or {}
+            else:
+                async with self._session.get(f"{self._moonraker_url}/printer/info") as resp:
+                    resp.raise_for_status()
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s poll failed: %s", self.printer_id, exc)
+            self._connected = False
+            self._discovered_objects = None
+            return
+
+        box = status.get("box") or {}
+        rack = status.get("filament_rack") or {}
+        print_stats = status.get("print_stats") or {}
+        sensor_detected = self._read_sensor_present(status)
+
+        async with self._lock:
+            self._connected = True
+            self._rebuild_slots(box, rack, sensor_detected)
+            await self._track_consumption(print_stats, box)
+            self._emit_slots_update()
+
+    def _read_sensor_present(self, status: dict[str, Any]) -> bool | None:
+        if not self._sensor_objects:
+            return None
+        detected_values = [
+            bool(status[obj].get("filament_detected"))
+            for obj in self._sensor_objects
+            if isinstance(status.get(obj), dict) and "filament_detected" in status[obj]
+        ]
+        if not detected_values:
+            return None
+        return any(detected_values)
+
+    def _detect_active_slot_index(self, box: dict[str, Any]) -> str | None:
+        if not self._has_cfs:
+            return "0-0"
+        for ams_id in range(4):
+            unit = box.get(f"T{ams_id + 1}")
+            if not isinstance(unit, dict) or unit.get("state") != "connect":
+                continue
+            fil = str(unit.get("filament") or "").strip().upper()
+            if fil and fil not in ("NONE", "-1", "0"):
+                letter = fil[-1]
+                if letter in SLOT_LETTERS:
+                    return f"{ams_id}-{SLOT_LETTERS.index(letter)}"
+        return None
+
+    async def _track_consumption(
+        self,
+        print_stats: dict[str, Any],
+        box: dict[str, Any],
+    ) -> None:
+        if not print_stats:
+            return
+
+        new_state = str(print_stats.get("state") or "standby").lower()
+        filename = str(print_stats.get("filename") or "").strip()
+        filament_used_mm = float(print_stats.get("filament_used") or 0.0)
+
+        prev_state = self._print_state
+        self._print_state = new_state
+        if filename:
+            self._print_filename = filename
+
+        active_slot = self._detect_active_slot_index(box)
+        target_spool_id = (
+            self._slot_spools.get(active_slot) if active_slot else None
+        ) or self._active_spool_id
+        if target_spool_id is not None:
+            self._active_spool_id = target_spool_id
+
+        if self._last_filament_used_mm is None:
+            self._last_filament_used_mm = filament_used_mm
+            return
+
+        if filament_used_mm < self._last_filament_used_mm:
+            self._last_filament_used_mm = filament_used_mm
+            return
+
+        delta_mm = filament_used_mm - self._last_filament_used_mm
+        self._last_filament_used_mm = filament_used_mm
+
+        if delta_mm > 0 and (new_state in ACTIVE_PRINT_STATES or prev_state in ACTIVE_PRINT_STATES):
+            self._pending_mm += delta_mm
+
+        job_ended = prev_state in ACTIVE_PRINT_STATES and new_state not in ACTIVE_PRINT_STATES
+        should_book = self._pending_mm >= MIN_BOOK_DELTA_MM or (job_ended and self._pending_mm > 0.1)
+
+        if should_book and target_spool_id is not None:
+            mm_to_book = self._pending_mm
+            self._pending_mm = 0.0
+            await self._book_consumption_mm(target_spool_id, mm_to_book)
+        elif job_ended:
+            self._pending_mm = 0.0
+
+    async def _book_consumption_mm(self, spool_id: int, length_mm: float) -> None:
+        try:
+            async with async_session_maker() as db:
+                result = await db.execute(
+                    select(Spool)
+                    .where(Spool.id == spool_id)
+                    .options(selectinload(Spool.filament))
+                )
+                spool = result.scalar_one_or_none()
+                if spool is None:
+                    return
+
+                filament = spool.filament
+                diameter = (
+                    float(filament.diameter_mm)
+                    if filament and getattr(filament, "diameter_mm", None)
+                    else self._default_diameter
+                )
+                density = (
+                    float(filament.density_g_cm3)
+                    if filament and getattr(filament, "density_g_cm3", None)
+                    else self._default_density
+                )
+                grams = round(_mm_to_grams(length_mm, diameter, density), 3)
+                if grams <= 0:
+                    return
+
+                note = (
+                    f"Print: {self._print_filename} ({length_mm:.1f} mm)"
+                    if self._print_filename
+                    else f"Print consumption ({length_mm:.1f} mm)"
+                )
+                service = SpoolService(db)
+                await service.record_consumption(
+                    spool=spool,
+                    delta_weight_g=grams,
+                    event_at=datetime.now(timezone.utc),
+                    source="creality_cfs",
+                    note=note,
+                )
+                await db.commit()
+                logger.info(
+                    "creality_cfs printer %s booked %.3fg (%.1fmm) on spool #%s",
+                    self.printer_id,
+                    grams,
+                    length_mm,
+                    spool_id,
+                )
+        except Exception as exc:
+            logger.exception(
+                "creality_cfs printer %s failed to book %.1fmm on spool #%s: %s",
+                self.printer_id,
+                length_mm,
+                spool_id,
+                exc,
+            )
+
+    async def _load_spool_details(
+        self,
+        spool_id: int | None,
+        filament_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve vendor, name, material, color, and temps from DB with fallback."""
+        material = str(filament_data.get("material_type") or filament_data.get("material") or "PLA")
+        color = str(filament_data.get("color") or filament_data.get("color_hex") or "FFFFFF").lstrip("#").upper()[:6]
+        min_temp = int(filament_data.get("nozzle_temp_min") or 190)
+        max_temp = int(filament_data.get("nozzle_temp_max") or 230)
+        vendor = "Generic"
+        name = material
+
+        if isinstance(spool_id, int):
+            try:
+                async with async_session_maker() as db:
+                    result = await db.execute(
+                        select(Spool)
+                        .where(Spool.id == spool_id)
+                        .options(selectinload(Spool.filament).selectinload(Filament.manufacturer))
+                    )
+                    spool = result.scalar_one_or_none()
+                    if spool and spool.filament:
+                        fil = spool.filament
+                        if getattr(fil, "material_type", None):
+                            material = str(fil.material_type)
+                        if getattr(fil, "designation", None):
+                            name = str(fil.designation)
+                        if getattr(fil, "manufacturer", None) and getattr(fil.manufacturer, "name", None):
+                            vendor = str(fil.manufacturer.name)
+                        if getattr(fil, "extruder_temp_min", None):
+                            min_temp = int(fil.extruder_temp_min)
+                        if getattr(fil, "extruder_temp_max", None):
+                            max_temp = int(fil.extruder_temp_max)
+            except Exception as exc:
+                logger.debug("creality_cfs spool #%s DB lookup fallback: %s", spool_id, exc)
+
+        return {
+            "type": material,
+            "vendor": vendor,
+            "name": name,
+            "color": color or "FFFFFF",
+            "minTemp": min_temp,
+            "maxTemp": max_temp,
+        }
+
+    async def _push_to_creality_ws(
+        self,
+        ams_id: int,
+        tray_id: int,
+        details: dict[str, Any],
+    ) -> None:
+        """Push assigned filament to Creality CFS touchscreen via ws://<host>:9999."""
+        if not self._enable_ws_writeback or not self._has_cfs or not self._session:
+            return
+        host = self._printer_host
+        if not host:
+            return
+
+        # Creality protocol: boxId=0 is External Spool, boxId=1..4 are CFS units
+        box_id = 0 if ams_id >= 200 else ams_id + 1
+        slot_id = 0 if box_id == 0 else tray_id
+        creality_color = f"#0{details['color'].lower()}"
+
+        payload = {
+            "method": "set",
+            "params": {
+                "modifyMaterial": {
+                    "boxId": box_id,
+                    "id": slot_id,
+                    "type": details["type"],
+                    "vendor": details["vendor"],
+                    "name": details["name"],
+                    "color": creality_color,
+                    "minTemp": details["minTemp"],
+                    "maxTemp": details["maxTemp"],
+                }
+            },
+        }
+
+        ws_url = f"ws://{host}:{self._ws_port}/"
+        try:
+            async with self._session.ws_connect(ws_url, timeout=5.0) as ws:
+                await ws.send_str(json.dumps({"ModeCode": "heart_beat"}))
+                try:
+                    await asyncio.wait_for(ws.receive(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                await ws.send_str(json.dumps(payload))
+                try:
+                    await asyncio.wait_for(ws.receive(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+            logger.info(
+                "creality_cfs printer %s pushed modifyMaterial to %s (boxId=%s id=%s %s %s)",
+                self.printer_id,
+                ws_url,
+                box_id,
+                slot_id,
+                details["type"],
+                creality_color,
+            )
+        except Exception as exc:
+            logger.warning(
+                "creality_cfs printer %s WS write-back to %s failed: %s",
+                self.printer_id,
+                ws_url,
+                exc,
+            )
+
+    def _rebuild_slots(
+        self,
+        box: dict[str, Any],
+        rack: dict[str, Any],
+        sensor_detected: bool | None,
+    ) -> None:
+        connected_boxes: list[tuple[int, str, dict[str, Any]]] = []
+        for ams_id in range(4):
+            unit_key = f"T{ams_id + 1}"
+            unit = box.get(unit_key)
+            if isinstance(unit, dict) and unit.get("state") == "connect":
+                connected_boxes.append((ams_id, unit_key, unit))
+
+        slots: list[dict[str, Any]] = []
+        ams_units: list[dict[str, Any]] = []
+
+        if connected_boxes:
+            self._has_cfs = True
+            ext_idx = "255-0"
+            ext_meta = self._slot_meta.get(ext_idx, {})
+            ext_color = _parse_creality_color(rack.get("color_value")) or ext_meta.get("color", "")
+            ext_mat = _parse_creality_material(rack.get("material_type")) or ext_meta.get("material", "")
+            slots.append(
+                {
+                    "slot_index": ext_idx,
+                    "slot_name": "External Spool",
+                    "slot_kind": "external",
+                    "tray_info_idx": "",
+                    "tray_type": ext_mat,
+                    "tray_color": ext_color,
+                    "present": bool(ext_color or ext_mat or self._slot_spools.get(ext_idx)),
+                    "spool_id": self._slot_spools.get(ext_idx),
+                }
+            )
+
+            for ams_id, unit_key, unit in connected_boxes:
+                colors = unit.get("color_value") or []
+                materials = unit.get("material_type") or []
+                ams_units.append(
+                    {
+                        "ams_id": ams_id,
+                        "tray_count": 4,
+                        "humidity": _to_number(unit.get("dry_and_humidity")),
+                        "temp": _to_number(unit.get("temperature")),
+                        "serial": str(unit.get("sn") or unit_key),
+                    }
+                )
+
+                for tray_id in range(4):
+                    slot_index = f"{ams_id}-{tray_id}"
+                    meta = self._slot_meta.get(slot_index, {})
+                    raw_color = colors[tray_id] if tray_id < len(colors) else ""
+                    raw_mat = materials[tray_id] if tray_id < len(materials) else ""
+                    color = _parse_creality_color(raw_color) or meta.get("color", "")
+                    mat = _parse_creality_material(raw_mat) or meta.get("material", "")
+                    slots.append(
+                        {
+                            "slot_index": slot_index,
+                            "slot_name": f"CFS {ams_id + 1}{SLOT_LETTERS[tray_id]}",
+                            "slot_kind": "tray",
+                            "tray_info_idx": "",
+                            "tray_type": mat,
+                            "tray_color": color,
+                            "present": bool(color or mat or self._slot_spools.get(slot_index)),
+                            "spool_id": self._slot_spools.get(slot_index),
+                        }
+                    )
+        else:
+            self._has_cfs = False
+            th_idx = "0-0"
+            meta = self._slot_meta.get(th_idx, {})
+            spool_id = self._slot_spools.get(th_idx)
+            present = sensor_detected if sensor_detected is not None else bool(spool_id)
+            slots.append(
+                {
+                    "slot_index": th_idx,
+                    "slot_name": "Toolhead 1",
+                    "slot_kind": "toolhead",
+                    "tray_info_idx": "",
+                    "tray_type": meta.get("material", ""),
+                    "tray_color": meta.get("color", ""),
+                    "present": present,
+                    "spool_id": spool_id,
+                }
+            )
+
+        self._slots = slots
+        self._ams_units = ams_units
+
+    def _build_ams_info(self) -> dict[str, Any]:
+        return {
+            "ams_count": len(self._ams_units),
+            "ams_type": "Creality CFS" if self._has_cfs else "Creality",
+            "slot_count": len(self._slots),
+            "external_spool": self._has_cfs,
+            "ams_units": self._ams_units,
+        }
+
+    def _emit_slots_update(self) -> None:
+        self.emit(
+            {
+                "event_type": "slots_update",
+                "slots": self._slots,
+                "ams_info": self._build_ams_info(),
+                "active_spool_id": self._active_spool_id,
+            }
+        )
+
+    async def send_filament_to_tray(
+        self,
+        ams_id: int,
+        tray_id: int,
+        filament_data: dict[str, Any],
+        spool_id: int | None = None,
+    ) -> None:
+        if spool_id is None:
+            spool_id = filament_data.get("id")
+        slot_index = f"{ams_id}-{tray_id}"
+        details = await self._load_spool_details(spool_id, filament_data)
+
+        async with self._lock:
+            if isinstance(spool_id, int):
+                for old_idx, sid in list(self._slot_spools.items()):
+                    if sid == spool_id and old_idx != slot_index:
+                        self._slot_spools.pop(old_idx, None)
+                        self._slot_meta.pop(old_idx, None)
+                self._slot_spools[slot_index] = spool_id
+                self._active_spool_id = spool_id
+
+            self._slot_meta[slot_index] = {
+                "material": details["type"],
+                "color": details["color"],
+            }
+
+            for slot in self._slots:
+                if slot["slot_index"] == slot_index:
+                    slot["spool_id"] = spool_id
+                    slot["tray_type"] = details["type"]
+                    slot["tray_color"] = details["color"]
+                    slot["present"] = True
+                elif isinstance(spool_id, int) and slot.get("spool_id") == spool_id:
+                    slot["spool_id"] = None
+
+            self._emit_slots_update()
+
+        await self._push_to_creality_ws(ams_id, tray_id, details)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "driver_key": self.driver_key,
+            "printer_id": self.printer_id,
+            "running": self._running,
+            "connected": self._connected,
+            "moonraker_url": self._moonraker_url,
+            "has_cfs": self._has_cfs,
+            "ws_writeback": self._enable_ws_writeback and self._has_cfs,
+            "print_state": self._print_state,
+            "print_filename": self._print_filename,
+            "filament_used_mm": round(self._last_filament_used_mm or 0.0, 1),
+            "active_spool_id": self._active_spool_id,
+            "ams_count": len(self._ams_units),
+            "slot_count": len(self._slots),
+            "slots": self._slots,
+        }
