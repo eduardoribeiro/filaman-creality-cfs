@@ -68,6 +68,52 @@ def _mm_to_grams(length_mm: float, diameter_mm: float, density_g_cm3: float) -> 
     return volume_cm3 * density_g_cm3
 
 
+def _slot_name_to_index(name: str) -> str | None:
+    """'T2C' -> '1-2' (box 1, tray C), matching the driver's slot_index format."""
+    name = str(name or "").strip().upper()
+    if len(name) == 3 and name[0] == "T" and name[1] in "1234" and name[2] in SLOT_LETTERS:
+        return f"{int(name[1]) - 1}-{SLOT_LETTERS.index(name[2])}"
+    return None
+
+
+def plan_from_metadata(
+    planned_g: Any,
+    tool_map: dict[str, Any] | None,
+    slot_spools: dict[str, int],
+) -> list[dict[str, Any]]:
+    """Map the slicer's ``filament_used_g`` (one entry per slicer filament) to slots.
+
+    Slicer filament ``i`` is tool ``T{i//4+1}{A-D}``; Creality's ``box.map`` says which
+    physical slot that tool uses. Entries with no planned grams are dropped.
+    """
+    if not isinstance(planned_g, list):
+        return []
+    plan: list[dict[str, Any]] = []
+    for i, raw in enumerate(planned_g):
+        grams = _to_number(raw)
+        if not grams or grams <= 0:
+            continue
+        tool = f"T{i // 4 + 1}{SLOT_LETTERS[i % 4]}" if i < 16 else None
+        slot = (tool_map or {}).get(tool, tool) if tool else None
+        slot_index = _slot_name_to_index(slot) if slot else None
+        plan.append(
+            {
+                "index": i,
+                "tool": tool,
+                "slot": slot,
+                "spool_id": slot_spools.get(slot_index) if slot_index else None,
+                "planned_g": round(grams, 2),
+            }
+        )
+    return plan
+
+
+def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
+    """Actual grams for EVERY usage row (0 when unused), so FilaMan never falls back
+    to the planned/measured weight and deducts filament that was not extruded."""
+    return {usage_id: float(used_g.get(spool_id, 0.0)) for usage_id, spool_id in usages}
+
+
 class Driver(BaseDriver):
     driver_key = "creality_cfs"
 
@@ -117,6 +163,7 @@ class Driver(BaseDriver):
         self._job_used_g: dict[int, float] = {}
         self._job_booked_mm: float = 0.0
         self._job_recovered = False
+        self._job_plan_saved = False
 
     def validate_config(self) -> None:
         if not self._moonraker_url.startswith(("http://", "https://")):
@@ -218,7 +265,7 @@ class Driver(BaseDriver):
 
             query_objs: list[str] = []
             if self._discovered_objects:
-                for candidate in ("box", "filament_rack", "print_stats"):
+                for candidate in ("box", "filament_rack", "print_stats", "virtual_sdcard"):
                     if candidate in self._discovered_objects:
                         query_objs.append(candidate)
                 query_objs.extend(self._sensor_objects)
@@ -248,7 +295,9 @@ class Driver(BaseDriver):
         async with self._lock:
             self._connected = True
             self._rebuild_slots(box, rack, sensor_detected)
-            await self._track_consumption(print_stats, box)
+            await self._track_consumption(
+                print_stats, box, status.get("virtual_sdcard") or {}
+            )
             self._emit_slots_update()
 
     def _read_sensor_present(self, status: dict[str, Any]) -> bool | None:
@@ -281,6 +330,7 @@ class Driver(BaseDriver):
         self,
         print_stats: dict[str, Any],
         box: dict[str, Any],
+        sdcard: dict[str, Any] | None = None,
     ) -> None:
         if not print_stats:
             return
@@ -305,6 +355,12 @@ class Driver(BaseDriver):
             if active and self._job_id is None:
                 self._job_recovered = True
                 await self._open_job(filename, filament_used_mm, total_duration_s)
+
+        if self._job_id is not None and not self._job_plan_saved:
+            plan = self._resolve_plan(sdcard or {}, box)
+            if plan:
+                self._job_plan_saved = True
+                await self._db_save_job_plan(self._job_id, plan)
 
         active_slot = self._detect_active_slot_index(box)
         target_spool_id = (
@@ -358,6 +414,7 @@ class Driver(BaseDriver):
                 self._job_id = existing["id"]
                 self._job_used_g = existing["used_g"]
                 self._job_booked_mm = existing["booked_mm"]
+                self._job_plan_saved = existing["has_plan"]
                 # Resume from what was booked so extrusion during downtime is not lost.
                 self._last_filament_used_mm = existing["booked_mm"]
                 logger.info(
@@ -367,6 +424,7 @@ class Driver(BaseDriver):
             await self._db_finalize_job(existing["id"], False, "stale")
         started_at = datetime.now(timezone.utc) - timedelta(seconds=max(0.0, duration_s))
         self._job_id = await self._db_create_job(filename, started_at)
+        self._job_plan_saved = False
         self._job_used_g = {}
         self._job_booked_mm = 0.0
 
@@ -391,6 +449,34 @@ class Driver(BaseDriver):
             self._job_id, spool_id, dict(self._job_used_g), self._job_booked_mm
         )
 
+    def _resolve_plan(self, sdcard: dict[str, Any], box: dict[str, Any]) -> list[dict[str, Any]]:
+        """Slicer-planned grams per tool, mapped to the CFS slot and spool.
+
+        Display only (stored in ``job.meta``): auto-refill can switch slots mid
+        print, so attribution always comes from the live active-slot tracking.
+        """
+        meta = ((sdcard.get("cur_print_data") or {}).get("metadata")) or {}
+        return plan_from_metadata(
+            meta.get("filament_used_g"),
+            box.get("map") if isinstance(box.get("map"), dict) else None,
+            self._slot_spools if self._has_cfs else {},
+        )
+
+    async def _db_save_job_plan(self, job_id: int, plan: list[dict[str, Any]]) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                job.meta = {
+                    **(job.meta or {}),
+                    "planned": plan,
+                    "planned_total_g": round(sum(p["planned_g"] for p in plan), 2),
+                }
+                await db.commit()
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s failed to save job plan: %s", self.printer_id, exc)
+
     async def _db_find_pending_job(self) -> dict[str, Any] | None:
         try:
             async with async_session_maker() as db:
@@ -412,6 +498,7 @@ class Driver(BaseDriver):
                         "filename": meta.get("filename", ""),
                         "booked_mm": float(meta.get("booked_mm") or 0.0),
                         "used_g": {int(k): float(v) for k, v in (meta.get("used_g") or {}).items()},
+                        "has_plan": bool(meta.get("planned")),
                     }
         except Exception as exc:
             logger.warning("creality_cfs printer %s job lookup failed: %s", self.printer_id, exc)
@@ -478,11 +565,7 @@ class Driver(BaseDriver):
                 if not success and sum(used.values()) <= 0:
                     await cancel_job(db, job)
                     return
-                override = {
-                    u.id: used[u.spool_id]
-                    for u in job.usages
-                    if u.spool_id in used and used[u.spool_id] > 0
-                }
+                override = usage_override([(u.id, u.spool_id) for u in job.usages], used)
                 await complete_job(db, job, usages_override=override, success=success)
         except Exception as exc:
             logger.exception("creality_cfs printer %s failed to finish print job #%s: %s", self.printer_id, job_id, exc)

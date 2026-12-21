@@ -72,7 +72,8 @@ class FakeDriverMixin:
         async def find():
             for jid, j in d.jobs.items():
                 if j["status"] == "pending":
-                    return {"id": jid, "filename": j["filename"], "booked_mm": j["booked_mm"], "used_g": dict(j["used_g"])}
+                    return {"id": jid, "filename": j["filename"], "booked_mm": j["booked_mm"],
+                            "used_g": dict(j["used_g"]), "has_plan": j.get("has_plan", False)}
             return None
 
         async def create(filename, started_at):
@@ -98,15 +99,22 @@ class FakeDriverMixin:
             d.deductions.append((spool_id, grams))
             return grams
 
+        d.plans = []
+
+        async def save_plan(jid, plan):
+            d.plans.append((jid, plan))
+            d.jobs[jid]["has_plan"] = True
+
+        d._db_save_job_plan = save_plan
         d._db_find_pending_job, d._db_create_job = find, create
         d._db_record_job_usage, d._db_finalize_job = record, finalize
         d._book_consumption_mm = book
         return d
 
-    def poll(self, d, state, used_mm, active="1A", filename="cube.gcode"):
+    def poll(self, d, state, used_mm, active="1A", filename="cube.gcode", box_extra=None, sdcard=None):
         stats = {"state": state, "filename": filename, "filament_used": used_mm, "total_duration": 60}
-        box = {"T1": {"state": "connect", "filament": active}}
-        run(d._track_consumption(stats, box))
+        box = {"T1": {"state": "connect", "filament": active}, **(box_extra or {})}
+        run(d._track_consumption(stats, box, sdcard))
 
 
 class PrintJobTests(FakeDriverMixin, unittest.TestCase):
@@ -189,6 +197,62 @@ class PrintJobTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d2, "printing", 10, filename="b.gcode")
         self.assertEqual(d2.jobs[1]["status"], "failed")
         self.assertEqual(d2.jobs[2]["status"], "pending")
+
+
+K2_PLAN = ["114.12", "130.82", "123.25", "3.24", "73.55", "161.02", "0.57", "44.35"]
+K2_SDCARD = {"cur_print_data": {"metadata": {"filament_used_g": K2_PLAN}}}
+
+
+class PlanTests(FakeDriverMixin, unittest.TestCase):
+    def test_plan_uses_box_map_not_index_order(self):
+        from creality_cfs.driver import plan_from_metadata
+
+        # Slicer filament 0 was remapped to physical slot T2B, filament 5 to T1A.
+        tool_map = {"T1A": "T2B", "T2B": "T1A"}
+        plan = plan_from_metadata(K2_PLAN, tool_map, {"1-1": 21, "0-0": 22})
+        by_index = {p["index"]: p for p in plan}
+        self.assertEqual(by_index[0]["slot"], "T2B")
+        self.assertEqual(by_index[0]["spool_id"], 21)
+        self.assertEqual(by_index[5]["tool"], "T2B")
+        self.assertEqual(by_index[5]["slot"], "T1A")
+        self.assertEqual(by_index[5]["spool_id"], 22)
+        self.assertEqual(by_index[5]["planned_g"], 161.02)
+
+    def test_plan_without_map_falls_back_to_index_order_and_skips_zero(self):
+        from creality_cfs.driver import plan_from_metadata
+
+        plan = plan_from_metadata(["10", "0", "abc", "5"], None, {"0-3": 9})
+        self.assertEqual([p["index"] for p in plan], [0, 3])
+        self.assertEqual(plan[1]["slot"], "T1D")
+        self.assertEqual(plan[1]["spool_id"], 9)
+        self.assertEqual(plan_from_metadata(None, None, {}), [])
+
+    def test_plan_is_saved_once_and_not_used_for_deduction(self):
+        d = self.make()
+        self.poll(d, "printing", 0, sdcard={})                    # metadata not there yet
+        self.assertEqual(d.plans, [])
+        self.poll(d, "printing", 1000, sdcard=K2_SDCARD)
+        self.poll(d, "printing", 2000, sdcard=K2_SDCARD)
+        self.assertEqual(len(d.plans), 1)
+        self.assertEqual(len(d.plans[0][1]), 8)
+        # Deductions come only from live extrusion (1000-mm chunks), never from the plan.
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), 6.0, places=2)
+
+    def test_resumed_job_with_plan_does_not_resave(self):
+        d = self.make()
+        self.poll(d, "printing", 0, sdcard=K2_SDCARD)
+        d2 = self.make()
+        d2.jobs, d2.deductions, d2.next_id = d.jobs, d.deductions, 2
+        self.poll(d2, "printing", 500, sdcard=K2_SDCARD)
+        self.assertEqual(d2.plans, [])
+
+    def test_override_covers_every_usage_with_zero_for_unused(self):
+        from creality_cfs.driver import usage_override
+
+        # Usage 3 (spool 13) has a row but no booked grams: must be an explicit 0,
+        # otherwise FilaMan would book its planned weight on a cancelled print.
+        override = usage_override([(1, 11), (2, 12), (3, 13), (4, None)], {11: 4.2, 12: 1.1})
+        self.assertEqual(override, {1: 4.2, 2: 1.1, 3: 0.0, 4: 0.0})
 
 
 class GatingTests(FakeDriverMixin, unittest.TestCase):
