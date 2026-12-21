@@ -5,7 +5,9 @@ A [FilaMan](https://github.com/Fire-Devils/filaman-system) **driver plugin** for
 
 - Auto-detects single-toolhead printers and chained CFS boxes (T1–T4, plus external spool)
 - Live slot telemetry (material, colour, humidity, temperature)
-- Automatic filament consumption tracking booked against the assigned spool
+- Automatic filament consumption tracking booked against the assigned spool (`enable_consumption_tracking`, on by default)
+- FilaMan **Print Jobs**: one job per print with grams per spool, no double deduction, resumes after a restart (`enable_print_jobs`, on by default; see [docs/setup.md](docs/setup.md#print-jobs))
+- Plugin icon in the FilaMan sidebar and admin list
 - **Experimental, off by default:** push spools assigned in FilaMan to the CFS touchscreen (enable `enable_ws_writeback` in the printer config; not yet tested on real hardware)
 
 ## Install
