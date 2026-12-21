@@ -5,7 +5,6 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,7 +20,8 @@ def _stub_app():
         m.__dict__.update(attrs)
         sys.modules[name] = m
         STUBBED.append(name)
-    mod("app"); mod("app.core"); mod("app.plugins"); mod("app.services"); mod("app.models")
+    for name in ("app", "app.core", "app.plugins", "app.services", "app.models"):
+        mod(name)
     mod("app.core.database", async_session_maker=None)
     mod("app.models", Filament=object, PrintJob=object, PrintJobUsage=object, PrinterSlot=object, Spool=object)
     class BaseDriver:
@@ -76,12 +76,14 @@ class FakeDriverMixin:
             return None
 
         async def create(filename, started_at):
-            jid = d.next_id; d.next_id += 1
+            jid = d.next_id
+            d.next_id += 1
             d.jobs[jid] = {"filename": filename, "used_g": {}, "booked_mm": 0.0, "status": "pending"}
             return jid
 
         async def record(jid, spool_id, used_g, booked_mm):
-            d.jobs[jid]["used_g"] = dict(used_g); d.jobs[jid]["booked_mm"] = booked_mm
+            d.jobs[jid]["used_g"] = dict(used_g)
+            d.jobs[jid]["booked_mm"] = booked_mm
 
         async def finalize(jid, success, state):
             j = d.jobs[jid]
