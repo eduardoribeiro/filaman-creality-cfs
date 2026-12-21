@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
@@ -13,8 +14,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.core.database import async_session_maker
-from app.models import Filament, PrinterSlot, Spool
+from app.models import Filament, PrintJob, PrintJobUsage, PrinterSlot, Spool
 from app.plugins.base import BaseDriver
+from app.services.print_job_service import cancel_job, complete_job, get_job
 from app.services.spool_service import SpoolService
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,52 @@ def _mm_to_grams(length_mm: float, diameter_mm: float, density_g_cm3: float) -> 
     return volume_cm3 * density_g_cm3
 
 
+def _slot_name_to_index(name: str) -> str | None:
+    """'T2C' -> '1-2' (box 1, tray C), matching the driver's slot_index format."""
+    name = str(name or "").strip().upper()
+    if len(name) == 3 and name[0] == "T" and name[1] in "1234" and name[2] in SLOT_LETTERS:
+        return f"{int(name[1]) - 1}-{SLOT_LETTERS.index(name[2])}"
+    return None
+
+
+def plan_from_metadata(
+    planned_g: Any,
+    tool_map: dict[str, Any] | None,
+    slot_spools: dict[str, int],
+) -> list[dict[str, Any]]:
+    """Map the slicer's ``filament_used_g`` (one entry per slicer filament) to slots.
+
+    Slicer filament ``i`` is tool ``T{i//4+1}{A-D}``; Creality's ``box.map`` says which
+    physical slot that tool uses. Entries with no planned grams are dropped.
+    """
+    if not isinstance(planned_g, list):
+        return []
+    plan: list[dict[str, Any]] = []
+    for i, raw in enumerate(planned_g):
+        grams = _to_number(raw)
+        if not grams or grams <= 0:
+            continue
+        tool = f"T{i // 4 + 1}{SLOT_LETTERS[i % 4]}" if i < 16 else None
+        slot = (tool_map or {}).get(tool, tool) if tool else None
+        slot_index = _slot_name_to_index(slot) if slot else None
+        plan.append(
+            {
+                "index": i,
+                "tool": tool,
+                "slot": slot,
+                "spool_id": slot_spools.get(slot_index) if slot_index else None,
+                "planned_g": round(grams, 2),
+            }
+        )
+    return plan
+
+
+def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
+    """Actual grams for EVERY usage row (0 when unused), so FilaMan never falls back
+    to the planned/measured weight and deducts filament that was not extruded."""
+    return {usage_id: float(used_g.get(spool_id, 0.0)) for usage_id, spool_id in usages}
+
+
 class Driver(BaseDriver):
     driver_key = "creality_cfs"
 
@@ -83,6 +131,11 @@ class Driver(BaseDriver):
         self._timeout = max(2, int(config.get("request_timeout_seconds", 10)))
         self._default_density = float(config.get("default_density_g_cm3") or 1.24)
         self._default_diameter = float(config.get("default_diameter_mm") or 1.75)
+        self._enable_consumption_tracking = bool(config.get("enable_consumption_tracking", True))
+        # Print jobs are built from the booked consumption, so they need tracking.
+        self._enable_print_jobs = self._enable_consumption_tracking and bool(
+            config.get("enable_print_jobs", True)
+        )
 
         self._connected = False
         self._session: aiohttp.ClientSession | None = None
@@ -104,6 +157,13 @@ class Driver(BaseDriver):
         self._print_filename: str = ""
         self._last_filament_used_mm: float | None = None
         self._pending_mm: float = 0.0
+
+        # FilaMan Print Job for the print in progress (None when idle)
+        self._job_id: int | None = None
+        self._job_used_g: dict[int, float] = {}
+        self._job_booked_mm: float = 0.0
+        self._job_recovered = False
+        self._job_plan_saved = False
 
     def validate_config(self) -> None:
         if not self._moonraker_url.startswith(("http://", "https://")):
@@ -205,7 +265,7 @@ class Driver(BaseDriver):
 
             query_objs: list[str] = []
             if self._discovered_objects:
-                for candidate in ("box", "filament_rack", "print_stats"):
+                for candidate in ("box", "filament_rack", "print_stats", "virtual_sdcard"):
                     if candidate in self._discovered_objects:
                         query_objs.append(candidate)
                 query_objs.extend(self._sensor_objects)
@@ -235,7 +295,9 @@ class Driver(BaseDriver):
         async with self._lock:
             self._connected = True
             self._rebuild_slots(box, rack, sensor_detected)
-            await self._track_consumption(print_stats, box)
+            await self._track_consumption(
+                print_stats, box, status.get("virtual_sdcard") or {}
+            )
             self._emit_slots_update()
 
     def _read_sensor_present(self, status: dict[str, Any]) -> bool | None:
@@ -268,6 +330,7 @@ class Driver(BaseDriver):
         self,
         print_stats: dict[str, Any],
         box: dict[str, Any],
+        sdcard: dict[str, Any] | None = None,
     ) -> None:
         if not print_stats:
             return
@@ -275,11 +338,29 @@ class Driver(BaseDriver):
         new_state = str(print_stats.get("state") or "standby").lower()
         filename = str(print_stats.get("filename") or "").strip()
         filament_used_mm = float(print_stats.get("filament_used") or 0.0)
+        total_duration_s = float(print_stats.get("total_duration") or 0.0)
 
         prev_state = self._print_state
         self._print_state = new_state
         if filename:
             self._print_filename = filename
+
+        active = new_state in ACTIVE_PRINT_STATES
+        was_active = prev_state in ACTIVE_PRINT_STATES
+
+        if self._enable_print_jobs:
+            if not self._job_recovered and not active:
+                self._job_recovered = True
+                await self._finalize_stale_job(new_state)
+            if active and self._job_id is None:
+                self._job_recovered = True
+                await self._open_job(filename, filament_used_mm, total_duration_s)
+
+        if self._job_id is not None and not self._job_plan_saved:
+            plan = self._resolve_plan(sdcard or {}, box)
+            if plan:
+                self._job_plan_saved = True
+                await self._db_save_job_plan(self._job_id, plan)
 
         active_slot = self._detect_active_slot_index(box)
         target_spool_id = (
@@ -288,31 +369,209 @@ class Driver(BaseDriver):
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
 
-        if self._last_filament_used_mm is None:
+        delta_mm = 0.0
+        if self._last_filament_used_mm is None or filament_used_mm < self._last_filament_used_mm:
+            # First sample, or Klipper reset the counter for a new print.
             self._last_filament_used_mm = filament_used_mm
-            return
-
-        if filament_used_mm < self._last_filament_used_mm:
+        else:
+            delta_mm = filament_used_mm - self._last_filament_used_mm
             self._last_filament_used_mm = filament_used_mm
+
+        job_ended = was_active and not active
+
+        if self._enable_consumption_tracking:
+            if delta_mm > 0 and (active or was_active):
+                self._pending_mm += delta_mm
+
+            should_book = self._pending_mm >= MIN_BOOK_DELTA_MM or (
+                job_ended and self._pending_mm > 0.1
+            )
+            if should_book and target_spool_id is not None:
+                mm_to_book = self._pending_mm
+                self._pending_mm = 0.0
+                grams = await self._book_consumption_mm(target_spool_id, mm_to_book)
+                if grams and self._job_id is not None:
+                    self._job_used_g[target_spool_id] = (
+                        self._job_used_g.get(target_spool_id, 0.0) + grams
+                    )
+                    self._job_booked_mm += mm_to_book
+                    await self._record_job_usage(target_spool_id)
+            elif job_ended:
+                self._pending_mm = 0.0
+
+        if job_ended and self._job_id is not None:
+            await self._close_job(new_state)
+
+    # -- Print Job lifecycle -------------------------------------------------
+    # Live consumption stays the single source of spool deductions. The job is
+    # completed with the grams we already booked; FilaMan's complete_job sees the
+    # printer-booked ``print_consumption`` events and does not deduct again.
+
+    async def _open_job(self, filename: str, used_mm: float, duration_s: float) -> None:
+        existing = await self._db_find_pending_job()
+        if existing is not None:
+            if existing["filename"] == filename and used_mm >= existing["booked_mm"]:
+                self._job_id = existing["id"]
+                self._job_used_g = existing["used_g"]
+                self._job_booked_mm = existing["booked_mm"]
+                self._job_plan_saved = existing["has_plan"]
+                # Resume from what was booked so extrusion during downtime is not lost.
+                self._last_filament_used_mm = existing["booked_mm"]
+                logger.info(
+                    "creality_cfs printer %s resumed print job #%s", self.printer_id, self._job_id
+                )
+                return
+            await self._db_finalize_job(existing["id"], False, "stale")
+        started_at = datetime.now(timezone.utc) - timedelta(seconds=max(0.0, duration_s))
+        self._job_id = await self._db_create_job(filename, started_at)
+        self._job_plan_saved = False
+        self._job_used_g = {}
+        self._job_booked_mm = 0.0
+
+    async def _close_job(self, end_state: str) -> None:
+        job_id = self._job_id
+        self._job_id = None
+        self._job_used_g = {}
+        self._job_booked_mm = 0.0
+        if job_id is not None:
+            await self._db_finalize_job(job_id, end_state == "complete", end_state)
+
+    async def _finalize_stale_job(self, state: str) -> None:
+        """A pending job left by a previous run while the printer is no longer printing."""
+        existing = await self._db_find_pending_job()
+        if existing is not None:
+            await self._db_finalize_job(existing["id"], state == "complete", state)
+
+    async def _record_job_usage(self, spool_id: int) -> None:
+        if self._job_id is None:
             return
+        await self._db_record_job_usage(
+            self._job_id, spool_id, dict(self._job_used_g), self._job_booked_mm
+        )
 
-        delta_mm = filament_used_mm - self._last_filament_used_mm
-        self._last_filament_used_mm = filament_used_mm
+    def _resolve_plan(self, sdcard: dict[str, Any], box: dict[str, Any]) -> list[dict[str, Any]]:
+        """Slicer-planned grams per tool, mapped to the CFS slot and spool.
 
-        if delta_mm > 0 and (new_state in ACTIVE_PRINT_STATES or prev_state in ACTIVE_PRINT_STATES):
-            self._pending_mm += delta_mm
+        Display only (stored in ``job.meta``): auto-refill can switch slots mid
+        print, so attribution always comes from the live active-slot tracking.
+        """
+        meta = ((sdcard.get("cur_print_data") or {}).get("metadata")) or {}
+        return plan_from_metadata(
+            meta.get("filament_used_g"),
+            box.get("map") if isinstance(box.get("map"), dict) else None,
+            self._slot_spools if self._has_cfs else {},
+        )
 
-        job_ended = prev_state in ACTIVE_PRINT_STATES and new_state not in ACTIVE_PRINT_STATES
-        should_book = self._pending_mm >= MIN_BOOK_DELTA_MM or (job_ended and self._pending_mm > 0.1)
+    async def _db_save_job_plan(self, job_id: int, plan: list[dict[str, Any]]) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                job.meta = {
+                    **(job.meta or {}),
+                    "planned": plan,
+                    "planned_total_g": round(sum(p["planned_g"] for p in plan), 2),
+                }
+                await db.commit()
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s failed to save job plan: %s", self.printer_id, exc)
 
-        if should_book and target_spool_id is not None:
-            mm_to_book = self._pending_mm
-            self._pending_mm = 0.0
-            await self._book_consumption_mm(target_spool_id, mm_to_book)
-        elif job_ended:
-            self._pending_mm = 0.0
+    async def _db_find_pending_job(self) -> dict[str, Any] | None:
+        try:
+            async with async_session_maker() as db:
+                result = await db.execute(
+                    select(PrintJob)
+                    .where(
+                        PrintJob.printer_id == self.printer_id,
+                        PrintJob.status == "pending",
+                        PrintJob.source == "api",
+                    )
+                    .order_by(PrintJob.id.desc())
+                )
+                for job in result.scalars().all():
+                    meta = job.meta or {}
+                    if meta.get("driver") != self.driver_key:
+                        continue
+                    return {
+                        "id": job.id,
+                        "filename": meta.get("filename", ""),
+                        "booked_mm": float(meta.get("booked_mm") or 0.0),
+                        "used_g": {int(k): float(v) for k, v in (meta.get("used_g") or {}).items()},
+                        "has_plan": bool(meta.get("planned")),
+                    }
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s job lookup failed: %s", self.printer_id, exc)
+        return None
 
-    async def _book_consumption_mm(self, spool_id: int, length_mm: float) -> None:
+    async def _db_create_job(self, filename: str, started_at: datetime) -> int | None:
+        try:
+            async with async_session_maker() as db:
+                job = PrintJob(
+                    name=Path(filename).stem if filename else "Creality print",
+                    printer_id=self.printer_id,
+                    status="pending",
+                    source="api",
+                    started_at=started_at,
+                    meta={
+                        "driver": self.driver_key,
+                        "filename": filename,
+                        "used_g": {},
+                        "booked_mm": 0.0,
+                    },
+                )
+                db.add(job)
+                await db.commit()
+                logger.info(
+                    "creality_cfs printer %s opened print job #%s (%s)",
+                    self.printer_id,
+                    job.id,
+                    filename,
+                )
+                return job.id
+        except Exception as exc:
+            logger.exception("creality_cfs printer %s failed to open print job: %s", self.printer_id, exc)
+            return None
+
+    async def _db_record_job_usage(
+        self, job_id: int, spool_id: int, used_g: dict[int, float], booked_mm: float
+    ) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                if not any(u.spool_id == spool_id for u in job.usages):
+                    db.add(PrintJobUsage(print_job_id=job.id, spool_id=spool_id, planned_weight_g=0.0))
+                job.meta = {
+                    **(job.meta or {}),
+                    "used_g": {str(k): round(v, 3) for k, v in used_g.items()},
+                    "booked_mm": round(booked_mm, 1),
+                }
+                await db.commit()
+        except Exception as exc:
+            logger.exception("creality_cfs printer %s failed to update print job: %s", self.printer_id, exc)
+
+    async def _db_finalize_job(self, job_id: int, success: bool, end_state: str) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                used = {int(k): float(v) for k, v in ((job.meta or {}).get("used_g") or {}).items()}
+                job.meta = {**(job.meta or {}), "end_state": end_state}
+                if not success:
+                    job.notes = f"Print ended in state '{end_state}'"
+                if not success and sum(used.values()) <= 0:
+                    await cancel_job(db, job)
+                    return
+                override = usage_override([(u.id, u.spool_id) for u in job.usages], used)
+                await complete_job(db, job, usages_override=override, success=success)
+        except Exception as exc:
+            logger.exception("creality_cfs printer %s failed to finish print job #%s: %s", self.printer_id, job_id, exc)
+
+    async def _book_consumption_mm(self, spool_id: int, length_mm: float) -> float | None:
+        """Book extruded length on a spool; returns the grams booked, or None."""
         try:
             async with async_session_maker() as db:
                 result = await db.execute(
@@ -322,7 +581,7 @@ class Driver(BaseDriver):
                 )
                 spool = result.scalar_one_or_none()
                 if spool is None:
-                    return
+                    return None
 
                 filament = spool.filament
                 diameter = (
@@ -337,7 +596,7 @@ class Driver(BaseDriver):
                 )
                 grams = round(_mm_to_grams(length_mm, diameter, density), 3)
                 if grams <= 0:
-                    return
+                    return None
 
                 note = (
                     f"Print: {self._print_filename} ({length_mm:.1f} mm)"
@@ -360,6 +619,7 @@ class Driver(BaseDriver):
                     length_mm,
                     spool_id,
                 )
+                return grams
         except Exception as exc:
             logger.exception(
                 "creality_cfs printer %s failed to book %.1fmm on spool #%s: %s",
@@ -368,6 +628,7 @@ class Driver(BaseDriver):
                 spool_id,
                 exc,
             )
+            return None
 
     async def _load_spool_details(
         self,
@@ -637,6 +898,9 @@ class Driver(BaseDriver):
             "ws_writeback": self._enable_ws_writeback and self._has_cfs,
             "print_state": self._print_state,
             "print_filename": self._print_filename,
+            "consumption_tracking": self._enable_consumption_tracking,
+            "print_jobs": self._enable_print_jobs,
+            "print_job_id": self._job_id,
             "filament_used_mm": round(self._last_filament_used_mm or 0.0, 1),
             "active_spool_id": self._active_spool_id,
             "ams_count": len(self._ams_units),

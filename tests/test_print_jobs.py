@@ -1,0 +1,286 @@
+"""Print Job lifecycle tests. Run without the FilaMan backend by stubbing ``app``;
+the four ``_db_*`` seams and ``_book_consumption_mm`` are faked, so no DB is touched."""
+import asyncio
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+STUBBED: list[str] = []
+
+
+def _stub_app():
+    if "app" in sys.modules:
+        return
+    def mod(name, **attrs):
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        sys.modules[name] = m
+        STUBBED.append(name)
+    for name in ("app", "app.core", "app.plugins", "app.services", "app.models"):
+        mod(name)
+    mod("app.core.database", async_session_maker=None)
+    mod("app.models", Filament=object, PrintJob=object, PrintJobUsage=object, PrinterSlot=object, Spool=object)
+    class BaseDriver:
+        def __init__(self, printer_id, config, emitter):
+            self.printer_id, self.config, self.emitter, self._running = printer_id, config, emitter, False
+    mod("app.plugins.base", BaseDriver=BaseDriver)
+    mod("app.services.print_job_service", cancel_job=None, complete_job=None, get_job=None)
+    mod("app.services.spool_service", SpoolService=object)
+    for n in ("sqlalchemy", "sqlalchemy.orm", "aiohttp"):
+        if n not in sys.modules:
+            try:
+                __import__(n)
+            except ImportError:
+                mod(n, select=None, selectinload=None, ClientSession=None, ClientTimeout=None)
+
+
+def setUpModule():
+    _stub_app()
+
+
+def tearDownModule():
+    for n in STUBBED:
+        sys.modules.pop(n, None)
+    sys.modules.pop("creality_cfs.driver", None)
+
+
+def run(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+class FakeDriverMixin:
+    """Driver with in-memory job storage and spool bookings."""
+
+    def make(self, **cfg):
+        from creality_cfs.driver import Driver
+
+        d = Driver(1, {"moonraker_url": "http://printer:7125", **cfg}, lambda e: None)
+        d.jobs = {}          # id -> {"filename","used_g","booked_mm","status","success","state"}
+        d.deductions = []    # (spool_id, grams) live bookings: the ONLY spool deductions
+        d.next_id = 1
+        d._has_cfs = True
+        d._slot_spools = {"0-0": 11, "0-1": 12, "1-2": 13}
+
+        async def find():
+            for jid, j in d.jobs.items():
+                if j["status"] == "pending":
+                    return {"id": jid, "filename": j["filename"], "booked_mm": j["booked_mm"],
+                            "used_g": dict(j["used_g"]), "has_plan": j.get("has_plan", False)}
+            return None
+
+        async def create(filename, started_at):
+            jid = d.next_id
+            d.next_id += 1
+            d.jobs[jid] = {"filename": filename, "used_g": {}, "booked_mm": 0.0, "status": "pending"}
+            return jid
+
+        async def record(jid, spool_id, used_g, booked_mm):
+            d.jobs[jid]["used_g"] = dict(used_g)
+            d.jobs[jid]["booked_mm"] = booked_mm
+
+        async def finalize(jid, success, state):
+            j = d.jobs[jid]
+            if j["status"] != "pending":
+                return
+            total = sum(j["used_g"].values())
+            j["status"] = "cancelled" if (not success and total <= 0) else ("completed" if success else "failed")
+            j["state"] = state
+
+        async def book(spool_id, mm):
+            grams = round(mm * 0.003, 3)
+            d.deductions.append((spool_id, grams))
+            return grams
+
+        d.plans = []
+
+        async def save_plan(jid, plan):
+            d.plans.append((jid, plan))
+            d.jobs[jid]["has_plan"] = True
+
+        d._db_save_job_plan = save_plan
+        d._db_find_pending_job, d._db_create_job = find, create
+        d._db_record_job_usage, d._db_finalize_job = record, finalize
+        d._book_consumption_mm = book
+        return d
+
+    def poll(self, d, state, used_mm, active="1A", filename="cube.gcode", box_extra=None, sdcard=None):
+        stats = {"state": state, "filename": filename, "filament_used": used_mm, "total_duration": 60}
+        box = {"T1": {"state": "connect", "filament": active}, **(box_extra or {})}
+        run(d._track_consumption(stats, box, sdcard))
+
+
+class PrintJobTests(FakeDriverMixin, unittest.TestCase):
+    def test_multi_spool_print_completes_without_double_deduction(self):
+        d = self.make()
+        self.poll(d, "standby", 0)
+        self.poll(d, "printing", 0, "1A")
+        self.assertEqual(len(d.jobs), 1)
+        self.poll(d, "printing", 1000, "1A")
+        self.poll(d, "printing", 2000, "1B")   # CFS swap
+        self.poll(d, "printing", 3000, "1B")
+        self.poll(d, "complete", 3000, "1B")
+        job = d.jobs[1]
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(set(job["used_g"]), {11, 12})
+        # Job totals equal the live bookings per spool: nothing is booked at job end.
+        for spool in (11, 12):
+            self.assertAlmostEqual(job["used_g"][spool], sum(g for s, g in d.deductions if s == spool), places=3)
+        self.assertAlmostEqual(sum(job["used_g"].values()), 9.0, places=2)
+        self.assertEqual(sum(g for _, g in d.deductions), sum(job["used_g"].values()))
+        self.assertIsNone(d._job_id)
+
+    def test_cancelled_midway_is_failed_with_consumption(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 500, "1A")
+        self.poll(d, "cancelled", 500, "1A")
+        self.assertEqual(d.jobs[1]["status"], "failed")
+        self.assertEqual(d.jobs[1]["state"], "cancelled")
+
+    def test_cancelled_before_extrusion_is_cancelled(self):
+        d = self.make()
+        self.poll(d, "printing", 0)
+        self.poll(d, "error", 0)
+        self.assertEqual(d.jobs[1]["status"], "cancelled")
+        self.assertEqual(d.deductions, [])
+
+    def test_pause_does_not_close_job(self):
+        d = self.make()
+        self.poll(d, "printing", 0)
+        self.poll(d, "paused", 100)
+        self.assertEqual(d.jobs[1]["status"], "pending")
+        self.poll(d, "printing", 400)
+        self.poll(d, "complete", 400)
+        self.assertEqual(len(d.jobs), 1)
+        self.assertEqual(d.jobs[1]["status"], "completed")
+
+    def test_restart_mid_print_resumes_job_and_books_downtime(self):
+        d = self.make()
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 1000)
+        jobs, deductions = d.jobs, d.deductions
+        # Plugin restarts: new driver instance, same DB, print still going, +2000 mm during downtime.
+        d2 = self.make()
+        d2.jobs, d2.deductions, d2.next_id = jobs, deductions, 2
+        self.poll(d2, "printing", 3000)
+        self.assertEqual(len(d2.jobs), 1)            # resumed, not duplicated
+        self.assertEqual(d2._job_id, 1)
+        self.assertAlmostEqual(sum(g for _, g in deductions), 9.0, places=2)   # downtime extrusion booked
+        self.poll(d2, "complete", 3000)
+        self.assertEqual(d2.jobs[1]["status"], "completed")
+        self.assertAlmostEqual(sum(d2.jobs[1]["used_g"].values()), 9.0, places=2)
+
+    def test_restart_after_print_ended_finalizes_stale_job(self):
+        d = self.make()
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 1000)
+        d2 = self.make()
+        d2.jobs, d2.deductions, d2.next_id = d.jobs, d.deductions, 2
+        self.poll(d2, "complete", 1000)
+        self.assertEqual(d2.jobs[1]["status"], "completed")
+        self.assertEqual(len(d2.jobs), 1)
+
+    def test_restart_with_different_file_closes_stale_and_opens_new(self):
+        d = self.make()
+        self.poll(d, "printing", 0, filename="a.gcode")
+        self.poll(d, "printing", 1000, filename="a.gcode")
+        d2 = self.make()
+        d2.jobs, d2.deductions, d2.next_id = d.jobs, d.deductions, 2
+        self.poll(d2, "printing", 10, filename="b.gcode")
+        self.assertEqual(d2.jobs[1]["status"], "failed")
+        self.assertEqual(d2.jobs[2]["status"], "pending")
+
+
+K2_PLAN = ["114.12", "130.82", "123.25", "3.24", "73.55", "161.02", "0.57", "44.35"]
+K2_SDCARD = {"cur_print_data": {"metadata": {"filament_used_g": K2_PLAN}}}
+
+
+class PlanTests(FakeDriverMixin, unittest.TestCase):
+    def test_plan_uses_box_map_not_index_order(self):
+        from creality_cfs.driver import plan_from_metadata
+
+        # Slicer filament 0 was remapped to physical slot T2B, filament 5 to T1A.
+        tool_map = {"T1A": "T2B", "T2B": "T1A"}
+        plan = plan_from_metadata(K2_PLAN, tool_map, {"1-1": 21, "0-0": 22})
+        by_index = {p["index"]: p for p in plan}
+        self.assertEqual(by_index[0]["slot"], "T2B")
+        self.assertEqual(by_index[0]["spool_id"], 21)
+        self.assertEqual(by_index[5]["tool"], "T2B")
+        self.assertEqual(by_index[5]["slot"], "T1A")
+        self.assertEqual(by_index[5]["spool_id"], 22)
+        self.assertEqual(by_index[5]["planned_g"], 161.02)
+
+    def test_plan_without_map_falls_back_to_index_order_and_skips_zero(self):
+        from creality_cfs.driver import plan_from_metadata
+
+        plan = plan_from_metadata(["10", "0", "abc", "5"], None, {"0-3": 9})
+        self.assertEqual([p["index"] for p in plan], [0, 3])
+        self.assertEqual(plan[1]["slot"], "T1D")
+        self.assertEqual(plan[1]["spool_id"], 9)
+        self.assertEqual(plan_from_metadata(None, None, {}), [])
+
+    def test_plan_is_saved_once_and_not_used_for_deduction(self):
+        d = self.make()
+        self.poll(d, "printing", 0, sdcard={})                    # metadata not there yet
+        self.assertEqual(d.plans, [])
+        self.poll(d, "printing", 1000, sdcard=K2_SDCARD)
+        self.poll(d, "printing", 2000, sdcard=K2_SDCARD)
+        self.assertEqual(len(d.plans), 1)
+        self.assertEqual(len(d.plans[0][1]), 8)
+        # Deductions come only from live extrusion (1000-mm chunks), never from the plan.
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), 6.0, places=2)
+
+    def test_resumed_job_with_plan_does_not_resave(self):
+        d = self.make()
+        self.poll(d, "printing", 0, sdcard=K2_SDCARD)
+        d2 = self.make()
+        d2.jobs, d2.deductions, d2.next_id = d.jobs, d.deductions, 2
+        self.poll(d2, "printing", 500, sdcard=K2_SDCARD)
+        self.assertEqual(d2.plans, [])
+
+    def test_override_covers_every_usage_with_zero_for_unused(self):
+        from creality_cfs.driver import usage_override
+
+        # Usage 3 (spool 13) has a row but no booked grams: must be an explicit 0,
+        # otherwise FilaMan would book its planned weight on a cancelled print.
+        override = usage_override([(1, 11), (2, 12), (3, 13), (4, None)], {11: 4.2, 12: 1.1})
+        self.assertEqual(override, {1: 4.2, 2: 1.1, 3: 0.0, 4: 0.0})
+
+
+class GatingTests(FakeDriverMixin, unittest.TestCase):
+    def test_tracking_off_books_nothing_but_exposes_state(self):
+        d = self.make(enable_consumption_tracking=False)
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 5000, filename="cube.gcode")
+        self.assertEqual(d.deductions, [])
+        self.assertEqual(d.jobs, {})
+        h = d.health()
+        self.assertEqual(h["print_state"], "printing")
+        self.assertEqual(h["print_filename"], "cube.gcode")
+        self.assertEqual(h["filament_used_mm"], 5000.0)
+        self.assertFalse(h["print_jobs"])
+
+    def test_print_jobs_off_still_tracks_consumption(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 1000)
+        self.poll(d, "complete", 1000)
+        self.assertEqual(d.jobs, {})
+        self.assertGreater(len(d.deductions), 0)
+
+    def test_defaults_are_on(self):
+        d = self.make()
+        self.assertTrue(d._enable_consumption_tracking)
+        self.assertTrue(d._enable_print_jobs)
+
+
+if __name__ == "__main__":
+    unittest.main()
