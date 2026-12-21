@@ -8,6 +8,8 @@
 | Field | Default | Notes |
 |---|---|---|
 | `moonraker_url` | – (required) | `http://host:7125` |
+| `enable_consumption_tracking` | `true` | Book extruded filament to the active spool live. Off = no deductions and no Print Jobs; print state stays visible in health |
+| `enable_print_jobs` | `true` | Create/complete a FilaMan Print Job per print (needs tracking on) |
 | `enable_ws_writeback` | `false` | **Experimental**, untested on real hardware. CFS only; turn on in the printer config to push assigned spools to the touchscreen |
 | `ws_port` | `9999` | |
 | `poll_interval_seconds` | `5` | 2–60 |
@@ -20,6 +22,22 @@
 
 ## How consumption works
 `print_stats.filament_used` (mm) is polled; deltas are accumulated and booked in ≥5 mm chunks (and at job end) to the spool in the active slot, converted to grams with the filament's diameter/density.
+
+## Print Jobs
+When a print starts the driver opens a FilaMan Print Job (status *Open*, source `api`) named after the G-code file. Each spool that is booked during the print (including CFS bay swaps) is added to the job with its grams. When the print ends:
+
+| Moonraker state | Job result |
+|---|---|
+| `complete` | Completed |
+| `cancelled` / `error` / other, filament was used | Failed (filament is still counted as used) |
+| `cancelled` / `error`, nothing extruded | Cancelled (discarded) |
+
+**No double deduction:** spools are deducted only by the live bookings. On completion FilaMan sees the printer-booked consumption and only records the grams on the job. Do not set the printer's *consumption by printer* option to "FilaMan books it" (`false`), or completion would deduct the planned grams again; leave it on *auto* or *printer*.
+
+If the plugin restarts mid-print it resumes the open job (same file) and books the filament extruded while it was down. A job left open by a previous run is closed when the printer is no longer printing.
+
+### Slicer Link
+FilaMan's Slicer Link creates its own Open print per export. With this plugin running, completing it does not deduct a second time (FilaMan reuses the printer-booked consumption), but you will have two entries for the same print: discard the Slicer Link one, or set `enable_print_jobs` to `false` to keep only the Slicer Link entries. Set `enable_consumption_tracking` to `false` only if you want Slicer Link alone to deduct.
 
 ## Tested hardware
 | Printer | Setup | Status |
