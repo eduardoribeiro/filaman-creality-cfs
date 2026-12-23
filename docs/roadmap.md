@@ -6,15 +6,14 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Print Jobs per print without double deduction, restart recovery, slicer-planned grams (0.5.x/0.6.0)
 - Optional `enable_consumption_tracking` / `enable_print_jobs` switches
 - Experimental CFS write-back is off by default
+- Booking and Print Job writes run outside the slot lock; poll-failure backoff with `last_error` in `health()`; optional Moonraker `api_key` (next release)
+- CFS tool-change gaps are attributed to the incoming tray and a missing slot never falls back to another spool (0.6.1)
 
 ## Correctness & robustness
-1. `_book_consumption_mm` runs inside `_poll_once` while `self._lock` is held (DB I/O under the lock); move booking outside it.
 3. Consumption is attributed to the slot active *at poll time*; tool changes between polls (default 5 s) can be misattributed. Subscribe to Moonraker's WebSocket (`notify_status_update`) and attribute per tool change.
 4. Purge/flush waste on colour changes is not modelled (optional grams-per-change setting).
 5. Material map has 9 codes; unknown codes pass through raw. Make it extensible and add more Creality types.
 6. WS write-back opens a socket per push, with no retry, no ack check and plaintext `ws://`. Add retry/backoff and verify the reply (then it can leave experimental).
-7. No Moonraker auth (API key / JWT). Add an optional `api_key` field.
-8. Poll-failure backoff and a `last_error` in `health()`.
 
 ## Features
 9. Read CFS RFID tag data / remaining length per slot (`has_rfid` is `false` today) to auto-create/match spools and sync remaining weight.
