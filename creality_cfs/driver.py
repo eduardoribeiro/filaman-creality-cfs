@@ -36,6 +36,9 @@ CREALITY_MATERIAL_MAP: dict[str, str] = {
 SLOT_LETTERS = ("A", "B", "C", "D")
 ACTIVE_PRINT_STATES = frozenset({"printing", "paused"})
 MIN_BOOK_DELTA_MM = 5.0
+# A failing poll is retried after poll_interval * 2**failures, capped here.
+BACKOFF_MAX_S = 30
+MAX_ERROR_LEN = 200
 
 
 def _parse_creality_color(raw: Any) -> str:
@@ -125,6 +128,8 @@ class Driver(BaseDriver):
     ):
         super().__init__(printer_id, config, emitter)
         self._moonraker_url = str(config.get("moonraker_url", "")).rstrip("/")
+        # Optional Moonraker API key (sent as X-Api-Key). Never logged or put in health().
+        self._api_key = str(config.get("api_key") or "").strip()
         self._enable_ws_writeback = bool(config.get("enable_ws_writeback", False))
         self._ws_port = int(config.get("ws_port") or 9999)
         self._poll_interval = max(2, int(config.get("poll_interval_seconds", 5)))
@@ -140,7 +145,15 @@ class Driver(BaseDriver):
         self._connected = False
         self._session: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        # Guards the slot model (_slots / _slot_spools) against send_filament_to_tray.
+        # Consumption tracking only runs on the poll task, so it never holds it across DB I/O.
         self._lock = asyncio.Lock()
+
+        # Poll health: consecutive failures drive the backoff, the rest shows in health().
+        self._consecutive_failures = 0
+        self._last_error: str | None = None
+        self._last_error_at: str | None = None
+        self._last_success_at: str | None = None
 
         self._discovered_objects: set[str] | None = None
         self._sensor_objects: list[str] = []
@@ -174,6 +187,14 @@ class Driver(BaseDriver):
         if not self._moonraker_url.startswith(("http://", "https://")):
             raise ValueError("moonraker_url must start with http:// or https://")
 
+    def _request_headers(self) -> dict[str, str]:
+        return {"X-Api-Key": self._api_key} if self._api_key else {}
+
+    def _get(self, url: str):
+        # No redirects: the API key must not follow a redirect to another host.
+        assert self._session is not None
+        return self._session.get(url, allow_redirects=False)
+
     @property
     def _printer_host(self) -> str:
         parsed = urlparse(self._moonraker_url)
@@ -185,7 +206,7 @@ class Driver(BaseDriver):
             return
         self._running = True
         timeout = aiohttp.ClientTimeout(total=self._timeout)
-        self._session = aiohttp.ClientSession(timeout=timeout)
+        self._session = aiohttp.ClientSession(timeout=timeout, headers=self._request_headers())
         await self._restore_assignments_from_db()
         await self._poll_once()
         self._poll_task = asyncio.create_task(self._poll_loop())
@@ -239,18 +260,62 @@ class Driver(BaseDriver):
                 exc,
             )
 
+    def _next_poll_delay(self) -> float:
+        """Poll interval, doubled per consecutive failure up to BACKOFF_MAX_S."""
+        if self._consecutive_failures <= 0:
+            return self._poll_interval
+        backoff = self._poll_interval * 2 ** min(self._consecutive_failures, 6)
+        return max(self._poll_interval, min(backoff, BACKOFF_MAX_S))
+
+    def _record_failure(self, exc: BaseException) -> None:
+        status = getattr(exc, "status", None)  # aiohttp.ClientResponseError
+        if status in (401, 403):
+            message = f"Moonraker rejected the request (HTTP {status}); check the API key"
+        else:
+            message = f"{type(exc).__name__}: {exc}"
+        message = message[:MAX_ERROR_LEN]
+        self._consecutive_failures += 1
+        # Log the first failure and any change of cause; repeats stay at debug level.
+        level = logging.WARNING if (self._consecutive_failures == 1 or message != self._last_error) else logging.DEBUG
+        logger.log(
+            level,
+            "creality_cfs printer %s poll failed (%d in a row): %s",
+            self.printer_id,
+            self._consecutive_failures,
+            message,
+        )
+        self._last_error = message
+        self._last_error_at = datetime.now(timezone.utc).isoformat()
+        self._connected = False
+        self._discovered_objects = None
+
+    def _record_success(self) -> None:
+        if self._consecutive_failures:
+            logger.info(
+                "creality_cfs printer %s poll recovered after %d failure(s)",
+                self.printer_id,
+                self._consecutive_failures,
+            )
+        self._consecutive_failures = 0
+        self._last_success_at = datetime.now(timezone.utc).isoformat()
+
     async def _poll_loop(self) -> None:
         while self._running:
-            await asyncio.sleep(self._poll_interval)
+            await asyncio.sleep(self._next_poll_delay())
             if not self._running:
                 break
-            await self._poll_once()
+            try:
+                await self._poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # a bad poll must never end the loop
+                self._record_failure(exc)
 
     async def _discover_objects(self) -> None:
         if not self._session:
             return
         url = f"{self._moonraker_url}/printer/objects/list"
-        async with self._session.get(url) as resp:
+        async with self._get(url) as resp:
             resp.raise_for_status()
             payload = await resp.json()
         objects = payload.get("result", {}).get("objects", []) or []
@@ -279,17 +344,15 @@ class Driver(BaseDriver):
             if query_objs:
                 qs = "&".join(quote(obj, safe="") for obj in query_objs)
                 url = f"{self._moonraker_url}/printer/objects/query?{qs}"
-                async with self._session.get(url) as resp:
+                async with self._get(url) as resp:
                     resp.raise_for_status()
                     payload = await resp.json()
                 status = payload.get("result", {}).get("status", {}) or {}
             else:
-                async with self._session.get(f"{self._moonraker_url}/printer/info") as resp:
+                async with self._get(f"{self._moonraker_url}/printer/info") as resp:
                     resp.raise_for_status()
         except Exception as exc:
-            logger.warning("creality_cfs printer %s poll failed: %s", self.printer_id, exc)
-            self._connected = False
-            self._discovered_objects = None
+            self._record_failure(exc)
             return
 
         box = status.get("box") or {}
@@ -297,12 +360,16 @@ class Driver(BaseDriver):
         print_stats = status.get("print_stats") or {}
         sensor_detected = self._read_sensor_present(status)
 
+        self._record_success()
         async with self._lock:
             self._connected = True
             self._rebuild_slots(box, rack, sensor_detected)
-            await self._track_consumption(
-                print_stats, box, status.get("virtual_sdcard") or {}, rack
-            )
+        # Booking and Print Job writes hit the database; keep them outside the lock so a
+        # slow commit cannot block send_filament_to_tray.
+        await self._track_consumption(
+            print_stats, box, status.get("virtual_sdcard") or {}, rack
+        )
+        async with self._lock:
             self._emit_slots_update()
 
     def _read_sensor_present(self, status: dict[str, Any]) -> bool | None:
@@ -967,6 +1034,11 @@ class Driver(BaseDriver):
             "running": self._running,
             "connected": self._connected,
             "moonraker_url": self._moonraker_url,
+            "api_key_configured": bool(self._api_key),
+            "consecutive_failures": self._consecutive_failures,
+            "last_error": self._last_error,
+            "last_error_at": self._last_error_at,
+            "last_success_at": self._last_success_at,
             "has_cfs": self._has_cfs,
             "ws_writeback": self._enable_ws_writeback and self._has_cfs,
             "print_state": self._print_state,

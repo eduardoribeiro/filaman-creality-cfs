@@ -1,13 +1,14 @@
 # Setup
 
 ## Printer prerequisites
-- Moonraker reachable from the FilaMan host (default port 7125). If Moonraker requires auth, add FilaMan's IP to `trusted_clients` (API-key support is on the [roadmap](roadmap.md)).
+- Moonraker reachable from the FilaMan host (default port 7125). If Moonraker requires auth, either add FilaMan's IP to `trusted_clients` or set `api_key` below. A stock Creality printer needs neither.
 - Optional, experimental touchscreen write-back (off by default): the printer's Creality WebSocket on port 9999 must be reachable (`enable_ws_writeback`).
 
 ## Configuration
 | Field | Default | Notes |
 |---|---|---|
 | `moonraker_url` | – (required) | `http://host:7125` |
+| `api_key` | empty | Optional Moonraker API key, sent as `X-Api-Key`. It is not encrypted over plain `http://`, is never logged and is not shown in `health()`. Requests do not follow redirects, so the key cannot leak to another host |
 | `enable_consumption_tracking` | `true` | Book extruded filament to the active spool live. Off = no deductions and no Print Jobs; print state stays visible in health |
 | `enable_print_jobs` | `true` | Create/complete a FilaMan Print Job per print (needs tracking on) |
 | `enable_ws_writeback` | `false` | **Experimental**, untested on real hardware. CFS only; turn on in the printer config to push assigned spools to the touchscreen |
@@ -16,6 +17,9 @@
 | `request_timeout_seconds` | `10` | 2–60 |
 | `default_density_g_cm3` | `1.24` | used if the filament has no density |
 | `default_diameter_mm` | `1.75` | used if the filament has no diameter |
+
+## Connection problems
+If Moonraker cannot be reached (printer off, network down, wrong key) the driver retries with a growing delay (the poll interval doubled per failure, at most 30 s) and goes back to the normal interval after the first successful poll. Only the first failure and a change of cause are logged as warnings; repeats stay at debug level. `health()` shows `connected`, `consecutive_failures`, `last_error`, `last_error_at` and `last_success_at`; `last_error` stays after recovery so you can see what went wrong. An HTTP 401/403 is reported as a rejected API key. Extrusion during an outage is not lost: it is booked on the next successful poll, to the slot active at that moment.
 
 ## Slot indexing
 `<box>-<tray>`: `0-0..3-3` are CFS T1–T4 trays A–D; `255-0` is the external spool; `0-0` alone for a single toolhead.

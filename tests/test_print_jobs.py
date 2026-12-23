@@ -27,6 +27,8 @@ def _stub_app():
     class BaseDriver:
         def __init__(self, printer_id, config, emitter):
             self.printer_id, self.config, self.emitter, self._running = printer_id, config, emitter, False
+        def emit(self, event):
+            self.emitter(event)
     mod("app.plugins.base", BaseDriver=BaseDriver)
     mod("app.services.print_job_service", cancel_job=None, complete_job=None, get_job=None)
     mod("app.services.spool_service", SpoolService=object)
@@ -397,3 +399,140 @@ class GatingTests(FakeDriverMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status=200):
+        self.payload, self.status = payload or {}, status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            err = Exception(f"{self.status}, message='Unauthorized'")
+            err.status = self.status
+            raise err
+
+    async def json(self):
+        return self.payload
+
+
+class FakeSession:
+    """Serves queued /printer/objects/query payloads; records calls."""
+
+    def __init__(self, queries=(), fail=None):
+        self.queries, self.fail, self.calls = list(queries), fail, []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.fail is not None:
+            raise self.fail
+        if "/printer/objects/list" in url:
+            return FakeResponse({"result": {"objects": ["box", "print_stats"]}})
+        return FakeResponse({"result": {"status": self.queries.pop(0) if len(self.queries) > 1 else self.queries[0]}})
+
+
+def _query(state, used_mm):
+    return {
+        "print_stats": {"state": state, "filename": "cube.gcode", "filament_used": used_mm, "total_duration": 60},
+        "box": {"T1": {"state": "connect", "filament": "A"}},
+    }
+
+
+class ApiKeyTests(FakeDriverMixin, unittest.TestCase):
+    def test_header_only_when_key_is_set(self):
+        self.assertEqual(self.make()._request_headers(), {})
+        self.assertEqual(self.make(api_key="  s3cret \n")._request_headers(), {"X-Api-Key": "s3cret"})
+
+    def test_key_is_never_exposed_in_health(self):
+        d = self.make(api_key="s3cret")
+        health = d.health()
+        self.assertTrue(health["api_key_configured"])
+        self.assertNotIn("s3cret", repr(health))
+
+    def test_requests_do_not_follow_redirects(self):
+        d = self.make(api_key="s3cret")
+        d._session = FakeSession(queries=[_query("standby", 0)])
+        run(d._poll_once())
+        self.assertTrue(d._session.calls)
+        for _, kwargs in d._session.calls:
+            self.assertIs(kwargs.get("allow_redirects"), False)
+
+    def test_rejected_key_is_reported_clearly(self):
+        d = self.make(api_key="wrong")
+        err = Exception("401")
+        err.status = 401
+        d._session = FakeSession(fail=err)
+        run(d._poll_once())
+        self.assertIn("API key", d.health()["last_error"])
+        self.assertNotIn("wrong", d.health()["last_error"])
+
+
+class PollHealthTests(FakeDriverMixin, unittest.TestCase):
+    def test_backoff_doubles_and_caps(self):
+        d = self.make(poll_interval_seconds=5)
+        delays = []
+        for failures in (0, 1, 2, 3, 4, 10):
+            d._consecutive_failures = failures
+            delays.append(d._next_poll_delay())
+        self.assertEqual(delays, [5, 10, 20, 30, 30, 30])
+
+    def test_failures_are_recorded_and_cleared_on_recovery(self):
+        d = self.make()
+        d._session = FakeSession(fail=RuntimeError("boom"))
+        run(d._poll_once())
+        run(d._poll_once())
+        health = d.health()
+        self.assertEqual(health["consecutive_failures"], 2)
+        self.assertIn("boom", health["last_error"])
+        self.assertIsNotNone(health["last_error_at"])
+        self.assertFalse(health["connected"])
+
+        d._session = FakeSession(queries=[_query("standby", 0)])
+        run(d._poll_once())
+        health = d.health()
+        self.assertEqual(health["consecutive_failures"], 0)
+        self.assertTrue(health["connected"])
+        self.assertIsNotNone(health["last_success_at"])
+        self.assertIn("boom", health["last_error"])   # last error stays visible for diagnosis
+
+    def test_poll_loop_survives_an_unexpected_error(self):
+        d = self.make()
+        d._running = True
+        d._next_poll_delay = lambda: 0
+        calls = []
+
+        async def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("db exploded")
+            d._running = False
+
+        d._poll_once = flaky
+        run(d._poll_loop())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(d.health()["consecutive_failures"], 1)
+        self.assertIn("db exploded", d.health()["last_error"])
+
+
+class LockScopeTests(FakeDriverMixin, unittest.TestCase):
+    def test_booking_does_not_hold_the_slot_lock(self):
+        d = self.make()
+        d._session = FakeSession(queries=[_query("printing", 0), _query("printing", 2000)])
+        held = []
+        inner = d._book_consumption_mm
+
+        async def book(spool_id, mm):
+            held.append(d._lock.locked())
+            return await inner(spool_id, mm)
+
+        d._book_consumption_mm = book
+        d._slot_spools = {"0-0": 11}
+        run(d._poll_once())
+        run(d._poll_once())
+        self.assertTrue(held, "expected a booking during the second poll")
+        self.assertFalse(any(held))
