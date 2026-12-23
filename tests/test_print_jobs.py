@@ -509,3 +509,127 @@ class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
         self.assertTrue(slot_no_implies_cfs(5))       # CFS tray
         self.assertTrue(slot_no_implies_cfs(1000))    # external spool next to a CFS
 
+
+
+def _entry(spool_id, grams):
+    return {"index": 0, "tool": "T1A", "slot": "T1A", "spool_id": spool_id, "planned_g": grams}
+
+
+class PlanCheckTests(FakeDriverMixin, unittest.TestCase):
+    def test_no_plan_gives_no_check(self):
+        from creality_cfs.driver import compare_plan
+
+        self.assertIsNone(compare_plan([], {1: 10.0}))
+
+    def test_k2_print_is_within_tolerance(self):
+        # Real K2 print: 650.9 g planned over 8 filaments, ~669 g measured (+2.8 %).
+        from creality_cfs.driver import compare_plan
+
+        plan = [_entry(i, g) for i, g in enumerate([114.12, 130.82, 123.25, 3.24, 73.55, 161.02, 0.57, 44.35], 1)]
+        used = {1: 118.0, 2: 134.0, 3: 127.0, 4: 6.0, 5: 76.0, 6: 163.0, 7: 0.9, 8: 44.1}
+        check = compare_plan(plan, used)
+        self.assertFalse(check["flagged"])
+        self.assertAlmostEqual(check["planned_total_g"], 650.92, places=2)
+        self.assertAlmostEqual(check["deviation_pct"], 2.8, places=1)
+
+    def test_large_total_deviation_is_flagged(self):
+        from creality_cfs.driver import compare_plan
+
+        check = compare_plan([_entry(1, 100.0)], {1: 130.0})
+        self.assertTrue(check["flagged"])
+        self.assertEqual(check["deviation_g"], 30.0)
+        self.assertEqual(check["deviation_pct"], 30.0)
+
+    def test_small_spool_swings_are_ignored(self):
+        from creality_cfs.driver import compare_plan
+
+        # +200 % on a 3 g plan is only 6 g: below the gram threshold.
+        check = compare_plan([_entry(1, 3.0), _entry(2, 200.0)], {1: 9.0, 2: 200.0})
+        self.assertFalse(check["flagged"])
+
+    def test_used_but_unplanned_spool_is_flagged(self):
+        from creality_cfs.driver import compare_plan
+
+        check = compare_plan([_entry(1, 200.0)], {1: 200.0, 9: 25.0})
+        self.assertTrue(check["flagged"])
+        odd = [s for s in check["spools"] if s["flagged"]]
+        self.assertEqual([s["spool_id"] for s in odd], [9])
+        self.assertIsNone(odd[0]["deviation_pct"])
+
+    def test_planned_spool_that_was_never_used_is_flagged(self):
+        from creality_cfs.driver import compare_plan
+
+        check = compare_plan([_entry(1, 100.0), _entry(2, 60.0)], {1: 100.0})
+        self.assertTrue([s for s in check["spools"] if s["spool_id"] == 2][0]["flagged"])
+
+    def test_note_names_the_off_plan_spool(self):
+        from creality_cfs.driver import compare_plan, plan_check_note
+
+        note = plan_check_note(compare_plan([_entry(1, 100.0)], {1: 100.0, 9: 25.0}))
+        self.assertIn("125.0 g measured vs 100.0 g planned", note)
+        self.assertIn("spool #9 25.0 g vs 0.0 g", note)
+
+
+class FinalizeWiringTests(FakeDriverMixin, unittest.TestCase):
+    """_db_finalize_job with the database calls replaced by in-memory fakes."""
+
+    def finalize(self, meta, success=True, state="complete"):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import creality_cfs.driver as drv
+
+        job = SimpleNamespace(
+            id=7, status="pending", notes=None, meta=meta,
+            usages=[SimpleNamespace(id=70, spool_id=1)],
+        )
+        calls = []
+
+        class Session:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        async def fake_get_job(db, jid):
+            return job
+
+        async def fake_complete(db, j, usages_override=None, success=True):
+            calls.append(("complete", usages_override, success))
+
+        async def fake_cancel(db, j):
+            calls.append(("cancel",))
+
+        d = drv.Driver(1, {"moonraker_url": "http://printer:7125"}, lambda e: None)   # real _db_finalize_job
+        with mock.patch.object(drv, "async_session_maker", lambda: Session()), \
+             mock.patch.object(drv, "get_job", fake_get_job), \
+             mock.patch.object(drv, "complete_job", fake_complete), \
+             mock.patch.object(drv, "cancel_job", fake_cancel):
+            run(d._db_finalize_job(7, success, state))
+        return job, calls
+
+    def meta(self, planned, used):
+        return {"planned": planned, "used_g": {"1": used}}
+
+    def test_finished_print_records_plan_check_without_note_when_on_plan(self):
+        job, calls = self.finalize(self.meta([_entry(1, 100.0)], 104.0))
+        self.assertEqual(job.meta["plan_check"]["measured_total_g"], 104.0)
+        self.assertFalse(job.meta["plan_check"]["flagged"])
+        self.assertIsNone(job.notes)
+        self.assertEqual(calls[0][0], "complete")
+
+    def test_deviation_adds_a_note_and_still_completes(self):
+        job, calls = self.finalize(self.meta([_entry(1, 100.0)], 140.0))
+        self.assertTrue(job.meta["plan_check"]["flagged"])
+        self.assertIn("Plan check", job.notes)
+        self.assertEqual(calls[0], ("complete", {70: 140.0}, True))   # deduction is still the measured grams
+
+    def test_failed_print_is_not_compared_to_the_plan(self):
+        job, calls = self.finalize(self.meta([_entry(1, 100.0)], 30.0), success=False, state="cancelled")
+        self.assertNotIn("plan_check", job.meta)
+        self.assertEqual(job.notes, "Print ended in state 'cancelled'")
+
+    def test_job_without_plan_has_no_check(self):
+        job, _ = self.finalize({"used_g": {"1": 50.0}})
+        self.assertNotIn("plan_check", job.meta)

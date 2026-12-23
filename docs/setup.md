@@ -58,6 +58,11 @@ If Moonraker exposes the slicer's `filament_used_g` (Creality Print does), the j
 
 Colours are never used to match anything: slots map to spools through FilaMan's slot assignments, and the plan maps to slots through the printer's `box.map`. FilaMan colours may differ from the slicer/printer palette (e.g. the K2 only offers a fixed palette) without affecting tracking. For the same reason, the experimental write-back may not be able to show a custom FilaMan colour on the printer. On finish every spool on the job gets an explicit used-grams value (0 if nothing was extruded), so FilaMan can never fall back to a planned weight.
 
+### Plan check
+When a print **completes** and the job has a plan, the driver compares the planned grams with what was booked live and stores the result in `job.meta["plan_check"]` (totals plus one row per spool: planned, measured, deviation in g and %). It is informational: the deduction is always the measured grams.
+
+A deviation is flagged (warning in the log and a "Plan check: ..." line in the job's notes) only when it is large in both ways: the total is off by at least 15 % **and** 10 g, or a single spool by at least 25 % **and** 10 g. A spool that was used but is not in the plan (or planned but never used) is flagged by grams alone, since that usually means a wrong slot assignment in FilaMan or an unexpected auto-refill switch. Cancelled or failed prints are not compared, because they are partial by nature. The thresholds are constants in `driver.py`; the stored per-spool numbers are also the data for modelling purge waste later.
+
 ### Slicer Link
 FilaMan's Slicer Link creates its own Open print per export. With this plugin running, completing it does not deduct a second time (FilaMan reuses the printer-booked consumption), but you will have two entries for the same print: discard the Slicer Link one, or set `enable_print_jobs` to `false` to keep only the Slicer Link entries. Set `enable_consumption_tracking` to `false` only if you want Slicer Link alone to deduct.
 
