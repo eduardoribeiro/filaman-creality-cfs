@@ -108,6 +108,80 @@ def plan_from_metadata(
     return plan
 
 
+# Plan check (finished prints only): a deviation is flagged only when it is large both
+# relative to the plan and in grams, so small spools and rounding never trigger it.
+PLAN_TOTAL_WARN_PCT = 15.0
+PLAN_TOTAL_WARN_G = 10.0
+PLAN_SPOOL_WARN_PCT = 25.0
+PLAN_SPOOL_WARN_G = 10.0
+
+
+def _deviation(planned_g: float, measured_g: float) -> tuple[float, float | None]:
+    """(grams, percent of plan); percent is None when nothing was planned."""
+    diff = round(measured_g - planned_g, 2)
+    return diff, (round(diff / planned_g * 100, 1) if planned_g > 0 else None)
+
+
+def compare_plan(plan: list[dict[str, Any]], used_g: dict[int, float]) -> dict[str, Any] | None:
+    """Slicer plan versus the grams booked live, overall and per spool.
+
+    None without a plan. A spool that was used but not planned (or planned but unused)
+    is usually a wrong slot assignment or an unexpected auto-refill switch, so it is
+    checked like any other deviation (percent is None, grams decide).
+    """
+    planned_total = sum(float(p.get("planned_g") or 0.0) for p in plan)
+    if planned_total <= 0:
+        return None
+    planned_by_spool: dict[int, float] = {}
+    for entry in plan:
+        spool_id = entry.get("spool_id")
+        if isinstance(spool_id, int):
+            planned_by_spool[spool_id] = planned_by_spool.get(spool_id, 0.0) + float(entry.get("planned_g") or 0.0)
+
+    spools = []
+    for spool_id in sorted(set(planned_by_spool) | {k for k, v in used_g.items() if v > 0}):
+        planned = planned_by_spool.get(spool_id, 0.0)
+        measured = float(used_g.get(spool_id, 0.0))
+        diff, pct = _deviation(planned, measured)
+        flagged = abs(diff) >= PLAN_SPOOL_WARN_G and (pct is None or abs(pct) >= PLAN_SPOOL_WARN_PCT)
+        spools.append(
+            {
+                "spool_id": spool_id,
+                "planned_g": round(planned, 2),
+                "measured_g": round(measured, 2),
+                "deviation_g": diff,
+                "deviation_pct": pct,
+                "flagged": flagged,
+            }
+        )
+    measured_total = sum(float(v) for v in used_g.values())
+    diff, pct = _deviation(planned_total, measured_total)
+    total_flagged = abs(diff) >= PLAN_TOTAL_WARN_G and pct is not None and abs(pct) >= PLAN_TOTAL_WARN_PCT
+    return {
+        "planned_total_g": round(planned_total, 2),
+        "measured_total_g": round(measured_total, 2),
+        "deviation_g": diff,
+        "deviation_pct": pct,
+        "flagged": total_flagged or any(s["flagged"] for s in spools),
+        "spools": spools,
+    }
+
+
+def plan_check_note(check: dict[str, Any]) -> str:
+    """One-line summary for the job's notes (used only when a deviation is flagged)."""
+    pct = check["deviation_pct"]
+    text = (
+        f"Plan check: {check['measured_total_g']:.1f} g measured vs {check['planned_total_g']:.1f} g planned"
+        f" ({check['deviation_g']:+.1f} g{'' if pct is None else f', {pct:+.1f}%'})."
+    )
+    odd = [
+        f"spool #{s['spool_id']} {s['measured_g']:.1f} g vs {s['planned_g']:.1f} g"
+        for s in check["spools"]
+        if s["flagged"]
+    ]
+    return text + (" Off-plan: " + "; ".join(odd) + "." if odd else "")
+
+
 def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
     """Actual grams for EVERY usage row (0 when unused), so FilaMan never falls back
     to the planned/measured weight and deducts filament that was not extruded."""
@@ -631,6 +705,15 @@ class Driver(BaseDriver):
                 job.meta = {**(job.meta or {}), "end_state": end_state}
                 if not success:
                     job.notes = f"Print ended in state '{end_state}'"
+                else:
+                    # Only a finished print is comparable: a cancelled one is partial by nature.
+                    check = compare_plan((job.meta or {}).get("planned") or [], used)
+                    if check is not None:
+                        job.meta = {**job.meta, "plan_check": check}
+                        if check["flagged"]:
+                            note = plan_check_note(check)
+                            job.notes = f"{job.notes}\n{note}" if job.notes else note
+                            logger.warning("creality_cfs printer %s job #%s: %s", self.printer_id, job_id, note)
                 if not success and sum(used.values()) <= 0:
                     await cancel_job(db, job)
                     return
