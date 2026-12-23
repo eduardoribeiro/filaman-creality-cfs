@@ -94,9 +94,16 @@ class FakeDriverMixin:
             j["status"] = "cancelled" if (not success and total <= 0) else ("completed" if success else "failed")
             j["state"] = state
 
+        d.booked_mm = []
+        d.fail_booking = 0   # number of upcoming bookings that fail (return None)
+
         async def book(spool_id, mm):
+            if d.fail_booking > 0:
+                d.fail_booking -= 1
+                return None
             grams = round(mm * 0.003, 3)
             d.deductions.append((spool_id, grams))
+            d.booked_mm.append((spool_id, mm))
             return grams
 
         d.plans = []
@@ -111,10 +118,10 @@ class FakeDriverMixin:
         d._book_consumption_mm = book
         return d
 
-    def poll(self, d, state, used_mm, active="1A", filename="cube.gcode", box_extra=None, sdcard=None):
+    def poll(self, d, state, used_mm, active="1A", filename="cube.gcode", box_extra=None, sdcard=None, rack=None):
         stats = {"state": state, "filename": filename, "filament_used": used_mm, "total_duration": 60}
         box = {"T1": {"state": "connect", "filament": active}, **(box_extra or {})}
-        run(d._track_consumption(stats, box, sdcard))
+        run(d._track_consumption(stats, box, sdcard, rack))
 
 
 class PrintJobTests(FakeDriverMixin, unittest.TestCase):
@@ -253,6 +260,82 @@ class PlanTests(FakeDriverMixin, unittest.TestCase):
         # otherwise FilaMan would book its planned weight on a cancelled print.
         override = usage_override([(1, 11), (2, 12), (3, 13), (4, None)], {11: 4.2, 12: 1.1})
         self.assertEqual(override, {1: 4.2, 2: 1.1, 3: 0.0, 4: 0.0})
+
+
+EXTERNAL_RACK = {"color_value": "0ff0000", "material_type": "000001"}
+EMPTY_RACK = {"color_value": "-1", "material_type": "-1"}
+
+
+class AttributionTests(FakeDriverMixin, unittest.TestCase):
+    def test_unknown_slot_never_falls_back_to_last_spool(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 100, "1A")            # known: books to spool 11
+        before = list(d.deductions)
+        self.poll(d, "printing", 500, "None", rack=EMPTY_RACK)   # no slot active, no external spool
+        self.poll(d, "printing", 900, "None", rack=EMPTY_RACK)
+        self.poll(d, "complete", 900, "None", rack=EMPTY_RACK)
+        self.assertEqual(d.deductions, before)
+
+    def test_active_slot_without_assigned_spool_is_skipped(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1D")               # slot 0-3 has no spool in FilaMan
+        self.poll(d, "printing", 800, "1D")
+        self.poll(d, "complete", 800, "1D")
+        self.assertEqual(d.deductions, [])
+        self.assertIsNone(d._active_spool_id)
+
+    def test_failed_booking_keeps_millimetres_and_retries(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        d.fail_booking = 2
+        self.poll(d, "printing", 100, "1A")             # fails
+        self.poll(d, "printing", 200, "1A")             # fails
+        self.assertEqual(d.booked_mm, [])
+        self.poll(d, "printing", 250, "1A")             # succeeds with everything extruded so far
+        self.assertEqual(d.booked_mm, [(11, 250.0)])
+
+    def test_failed_final_booking_is_retried_after_print_ends(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 2, "1A")               # below the 5 mm chunk size
+        d.fail_booking = 1
+        self.poll(d, "complete", 2, "1A")               # final flush fails
+        self.assertEqual(d.booked_mm, [])
+        self.poll(d, "standby", 0, "1A")                # next poll retries
+        self.assertEqual(d.booked_mm, [(11, 2.0)])
+
+    def test_tool_change_books_pending_to_previous_spool(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 2, "1A")               # 2 mm pending on spool 11
+        self.poll(d, "printing", 4, "1B")               # swap: 2 mm to 11, new 2 mm pending on 12
+        self.assertEqual(d.booked_mm, [(11, 2.0)])
+        self.poll(d, "complete", 4, "1B")
+        self.assertEqual(d.booked_mm, [(11, 2.0), (12, 2.0)])
+
+    def test_external_spool_books_to_external_slot(self):
+        d = self.make(enable_print_jobs=False)
+        d._slot_spools["255-0"] = 14
+        self.poll(d, "printing", 0, "None", rack=EXTERNAL_RACK)
+        self.poll(d, "printing", 100, "None", rack=EXTERNAL_RACK)
+        self.assertEqual(d.booked_mm, [(14, 100.0)])
+
+    def test_external_spool_without_assignment_or_loaded_is_skipped(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "None", rack=EXTERNAL_RACK)
+        self.poll(d, "printing", 100, "None", rack=EXTERNAL_RACK)   # loaded but no spool assigned
+        d._slot_spools["255-0"] = 14
+        self.poll(d, "printing", 200, "None", rack=EMPTY_RACK)      # assigned but nothing loaded
+        self.assertEqual(d.booked_mm, [])
+
+    def test_gap_between_cfs_trays_is_not_the_external_spool(self):
+        d = self.make(enable_print_jobs=False)
+        d._slot_spools["255-0"] = 14
+        self.poll(d, "printing", 0, "1A", rack=EXTERNAL_RACK)
+        self.poll(d, "printing", 100, "1A", rack=EXTERNAL_RACK)
+        self.poll(d, "printing", 300, "None", rack=EXTERNAL_RACK)   # tool change in progress
+        self.assertEqual(d.booked_mm, [(11, 100.0)])
 
 
 class GatingTests(FakeDriverMixin, unittest.TestCase):

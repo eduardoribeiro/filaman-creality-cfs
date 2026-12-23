@@ -21,7 +21,12 @@
 `<box>-<tray>`: `0-0..3-3` are CFS T1–T4 trays A–D; `255-0` is the external spool; `0-0` alone for a single toolhead.
 
 ## How consumption works
-`print_stats.filament_used` (mm) is polled; deltas are accumulated and booked in ≥5 mm chunks (and at job end) to the spool in the active slot, converted to grams with the filament's diameter/density.
+`print_stats.filament_used` (mm) is polled; deltas are accumulated per spool and booked in ≥5 mm chunks (and when the print ends or the active slot changes) to the spool in the active slot, converted to grams with the filament's diameter/density.
+
+Which spool is booked:
+- The slot that is positively active (CFS tray, or the toolhead on a printer without CFS) **and** has a spool assigned in FilaMan. If either is missing, nothing is booked and a warning is logged; the plugin never falls back to the last spool it saw.
+- With a CFS, if no tray is active during a print and an external spool is loaded (`filament_rack` reports material/colour), the external slot's spool is used. A gap between trays during a tool change is not treated as the external spool.
+- If a booking fails (e.g. database error), the extruded length is kept and retried on the next poll instead of being dropped.
 
 ## Print Jobs
 When a print starts the driver opens a FilaMan Print Job (status *Open*, source `api`) named after the G-code file. Each spool that is booked during the print (including CFS bay swaps) is added to the job with its grams. When the print ends:

@@ -9,7 +9,6 @@ Items are checked against the current driver; "done" items are listed so they ar
 
 ## Correctness & robustness
 1. `_book_consumption_mm` runs inside `_poll_once` while `self._lock` is held (DB I/O under the lock); move booking outside it.
-2. `_pending_mm` is zeroed before booking; a failed booking loses that consumption. Restore it on failure.
 3. Consumption is attributed to the slot active *at poll time*; tool changes between polls (default 5 s) can be misattributed. Subscribe to Moonraker's WebSocket (`notify_status_update`) and attribute per tool change.
 4. Purge/flush waste on colour changes is not modelled (optional grams-per-change setting).
 5. Material map has 9 codes; unknown codes pass through raw. Make it extensible and add more Creality types.

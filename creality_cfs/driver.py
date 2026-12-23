@@ -156,7 +156,10 @@ class Driver(BaseDriver):
         self._print_state: str = "standby"
         self._print_filename: str = ""
         self._last_filament_used_mm: float | None = None
-        self._pending_mm: float = 0.0
+        # Extruded mm not yet booked, per spool (kept until the booking succeeds)
+        self._pending_mm: dict[int, float] = {}
+        self._unattributed_mm: float = 0.0
+        self._print_used_cfs = False
 
         # FilaMan Print Job for the print in progress (None when idle)
         self._job_id: int | None = None
@@ -296,7 +299,7 @@ class Driver(BaseDriver):
             self._connected = True
             self._rebuild_slots(box, rack, sensor_detected)
             await self._track_consumption(
-                print_stats, box, status.get("virtual_sdcard") or {}
+                print_stats, box, status.get("virtual_sdcard") or {}, rack
             )
             self._emit_slots_update()
 
@@ -331,6 +334,7 @@ class Driver(BaseDriver):
         print_stats: dict[str, Any],
         box: dict[str, Any],
         sdcard: dict[str, Any] | None = None,
+        rack: dict[str, Any] | None = None,
     ) -> None:
         if not print_stats:
             return
@@ -362,10 +366,10 @@ class Driver(BaseDriver):
                 self._job_plan_saved = True
                 await self._db_save_job_plan(self._job_id, plan)
 
-        active_slot = self._detect_active_slot_index(box)
-        target_spool_id = (
-            self._slot_spools.get(active_slot) if active_slot else None
-        ) or self._active_spool_id
+        if active and not was_active:
+            self._print_used_cfs = False
+            self._unattributed_mm = 0.0
+        target_spool_id = self._resolve_booking_target(box, rack or {}, active)
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
 
@@ -381,26 +385,69 @@ class Driver(BaseDriver):
 
         if self._enable_consumption_tracking:
             if delta_mm > 0 and (active or was_active):
-                self._pending_mm += delta_mm
-
-            should_book = self._pending_mm >= MIN_BOOK_DELTA_MM or (
-                job_ended and self._pending_mm > 0.1
-            )
-            if should_book and target_spool_id is not None:
-                mm_to_book = self._pending_mm
-                self._pending_mm = 0.0
-                grams = await self._book_consumption_mm(target_spool_id, mm_to_book)
-                if grams and self._job_id is not None:
-                    self._job_used_g[target_spool_id] = (
-                        self._job_used_g.get(target_spool_id, 0.0) + grams
+                if target_spool_id is None:
+                    # Unknown slot or no spool assigned: never guess a spool.
+                    if self._unattributed_mm == 0.0:
+                        logger.warning(
+                            "creality_cfs printer %s: filament is being used but no spool is "
+                            "assigned to the active slot; not booking",
+                            self.printer_id,
+                        )
+                    self._unattributed_mm += delta_mm
+                else:
+                    self._pending_mm[target_spool_id] = (
+                        self._pending_mm.get(target_spool_id, 0.0) + delta_mm
                     )
-                    self._job_booked_mm += mm_to_book
-                    await self._record_job_usage(target_spool_id)
-            elif job_ended:
-                self._pending_mm = 0.0
+            for spool_id in list(self._pending_mm):
+                mm = self._pending_mm[spool_id]
+                if mm >= MIN_BOOK_DELTA_MM or not active or spool_id != target_spool_id:
+                    await self._flush_pending(spool_id)
+            if job_ended:
+                if self._unattributed_mm > 0:
+                    logger.warning(
+                        "creality_cfs printer %s: %.1f mm extruded without a known spool were not booked",
+                        self.printer_id,
+                        self._unattributed_mm,
+                    )
+                self._unattributed_mm = 0.0
 
         if job_ended and self._job_id is not None:
             await self._close_job(new_state)
+
+    def _resolve_booking_target(
+        self, box: dict[str, Any], rack: dict[str, Any], printing: bool
+    ) -> int | None:
+        """Spool that is feeding right now, or None when it cannot be determined.
+
+        Only a slot that is positively active and has a spool assigned counts; there is
+        no fallback to the previously active spool.
+        """
+        slot = self._detect_active_slot_index(box)
+        if slot is not None and self._has_cfs and printing:
+            self._print_used_cfs = True
+        if slot is None and self._has_cfs and printing and not self._print_used_cfs:
+            # No CFS tray is feeding: the external spool, if one is loaded. Once a tray
+            # has fed in this print, a gap is a tool change in progress, not the external spool.
+            if _parse_creality_color(rack.get("color_value")) or _parse_creality_material(
+                rack.get("material_type")
+            ):
+                slot = "255-0"
+        return self._slot_spools.get(slot) if slot else None
+
+    async def _flush_pending(self, spool_id: int) -> None:
+        mm = self._pending_mm.get(spool_id, 0.0)
+        if mm <= 0.1:
+            self._pending_mm.pop(spool_id, None)
+            return
+        grams = await self._book_consumption_mm(spool_id, mm)
+        if grams is None:
+            # Booking failed: keep the millimetres and retry on the next poll.
+            return
+        self._pending_mm.pop(spool_id, None)
+        if grams > 0 and self._job_id is not None:
+            self._job_used_g[spool_id] = self._job_used_g.get(spool_id, 0.0) + grams
+            self._job_booked_mm += mm
+            await self._record_job_usage(spool_id)
 
     # -- Print Job lifecycle -------------------------------------------------
     # Live consumption stays the single source of spool deductions. The job is
@@ -571,7 +618,11 @@ class Driver(BaseDriver):
             logger.exception("creality_cfs printer %s failed to finish print job #%s: %s", self.printer_id, job_id, exc)
 
     async def _book_consumption_mm(self, spool_id: int, length_mm: float) -> float | None:
-        """Book extruded length on a spool; returns the grams booked, or None."""
+        """Book extruded length on a spool.
+
+        Returns the grams booked, 0.0 when there is nothing to book (spool gone or zero
+        weight; do not retry) or None on a failure worth retrying.
+        """
         try:
             async with async_session_maker() as db:
                 result = await db.execute(
@@ -581,7 +632,7 @@ class Driver(BaseDriver):
                 )
                 spool = result.scalar_one_or_none()
                 if spool is None:
-                    return None
+                    return 0.0
 
                 filament = spool.filament
                 diameter = (
@@ -596,7 +647,7 @@ class Driver(BaseDriver):
                 )
                 grams = round(_mm_to_grams(length_mm, diameter, density), 3)
                 if grams <= 0:
-                    return None
+                    return 0.0
 
                 note = (
                     f"Print: {self._print_filename} ({length_mm:.1f} mm)"
