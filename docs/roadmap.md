@@ -6,6 +6,7 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Print Jobs per print without double deduction, restart recovery, slicer-planned grams (0.5.x/0.6.0)
 - Optional `enable_consumption_tracking` / `enable_print_jobs` switches
 - Experimental CFS write-back is off by default
+- Planned vs measured grams stored on the job (`plan_check`), large deviations flagged (next release)
 
 ## Correctness & robustness
 1. `_book_consumption_mm` runs inside `_poll_once` while `self._lock` is held (DB I/O under the lock); move booking outside it.
@@ -20,7 +21,6 @@ Items are checked against the current driver; "done" items are listed so they ar
 9. Read CFS RFID tag data / remaining length per slot (`has_rfid` is `false` today) to auto-create/match spools and sync remaining weight.
 10. Real auto-match (`supports_auto_match`) by material + colour.
 11. More telemetry: print progress/ETA, temperatures, humidity alerts.
-12. Compare planned grams (from the slicer) with measured grams on the job and surface large deviations.
 13. Validate more models (K1C, K1 Max, Hi, Ender-3 V3, K2 Plus) and CFS Lite vs CFS differences.
 
 ## Quality
