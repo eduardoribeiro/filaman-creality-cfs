@@ -26,6 +26,7 @@
 Which spool is booked:
 - The slot that is positively active (CFS tray, or the toolhead on a printer without CFS) **and** has a spool assigned in FilaMan. If either is missing, nothing is booked and a warning is logged; the plugin never falls back to the last spool it saw.
 - With a CFS, if no tray is active during a print and an external spool is loaded (`filament_rack` reports material/colour), the external slot's spool is used. A gap between trays during a tool change is not treated as the external spool.
+- CFS tool changes: between two trays every `filament` field reads `None` for ~20-25 s and the printer extrudes a constant ~14 mm while loading the new tray (K2 log). The first poll after the outgoing tray unloads still belongs to it; what is extruded during the gap is held and booked to the incoming tray. A gap that never resolves (print ends) is logged as unbooked.
 - If a booking fails (e.g. database error), the extruded length is kept and retried on the next poll instead of being dropped.
 
 ## Print Jobs

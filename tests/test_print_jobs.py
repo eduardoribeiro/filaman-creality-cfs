@@ -269,13 +269,41 @@ EMPTY_RACK = {"color_value": "-1", "material_type": "-1"}
 class AttributionTests(FakeDriverMixin, unittest.TestCase):
     def test_unknown_slot_never_falls_back_to_last_spool(self):
         d = self.make(enable_print_jobs=False)
-        self.poll(d, "printing", 0, "1A")
-        self.poll(d, "printing", 100, "1A")            # known: books to spool 11
-        before = list(d.deductions)
-        self.poll(d, "printing", 500, "None", rack=EMPTY_RACK)   # no slot active, no external spool
+        d._active_spool_id = 11                          # a spool seen earlier must not be reused
+        self.poll(d, "printing", 0, "None", rack=EMPTY_RACK)
+        self.poll(d, "printing", 500, "None", rack=EMPTY_RACK)
         self.poll(d, "printing", 900, "None", rack=EMPTY_RACK)
         self.poll(d, "complete", 900, "None", rack=EMPTY_RACK)
-        self.assertEqual(d.deductions, before)
+        self.assertEqual(d.deductions, [])
+
+    def test_tool_change_gap_goes_to_incoming_tray(self):
+        # Shape of the K2 log: B feeding -> None (tool change, +14 mm load) -> A feeding.
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1B")
+        self.poll(d, "printing", 1000, "1B")             # 1000 mm on B (spool 12)
+        self.poll(d, "printing", 1008, "None")           # first None poll: still B's extrusion
+        self.poll(d, "printing", 1013, "None")           # load/prime during the gap ...
+        self.poll(d, "printing", 1022, "None")           # ... 14 mm in total
+        self.poll(d, "printing", 1022, "1A")             # A (spool 11) takes over
+        self.poll(d, "complete", 1022, "1A")
+        self.assertAlmostEqual(sum(mm for sp, mm in d.booked_mm if sp == 12), 1008.0, places=1)
+        self.assertAlmostEqual(sum(mm for sp, mm in d.booked_mm if sp == 11), 14.0, places=1)
+
+    def test_gap_that_never_resolves_is_not_booked(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1B")
+        self.poll(d, "printing", 100, "1B")
+        self.poll(d, "printing", 103, "None")            # outgoing spool's last bit
+        self.poll(d, "printing", 120, "None")            # gap
+        self.poll(d, "complete", 120, "None")
+        self.assertEqual(sum(mm for _, mm in d.booked_mm), 103.0)
+
+    def test_negative_delta_at_print_end_is_ignored(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 500, "1A")
+        self.poll(d, "complete", 497, "1A")              # final retraction: -3 mm
+        self.assertEqual(d.booked_mm, [(11, 500.0)])
 
     def test_active_slot_without_assigned_spool_is_skipped(self):
         d = self.make(enable_print_jobs=False)
@@ -335,7 +363,9 @@ class AttributionTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d, "printing", 0, "1A", rack=EXTERNAL_RACK)
         self.poll(d, "printing", 100, "1A", rack=EXTERNAL_RACK)
         self.poll(d, "printing", 300, "None", rack=EXTERNAL_RACK)   # tool change in progress
-        self.assertEqual(d.booked_mm, [(11, 100.0)])
+        self.poll(d, "printing", 320, "None", rack=EXTERNAL_RACK)
+        self.poll(d, "complete", 320, "None", rack=EXTERNAL_RACK)
+        self.assertFalse([b for b in d.booked_mm if b[0] == 14])
 
 
 class GatingTests(FakeDriverMixin, unittest.TestCase):

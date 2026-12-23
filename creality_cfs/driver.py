@@ -160,6 +160,8 @@ class Driver(BaseDriver):
         self._pending_mm: dict[int, float] = {}
         self._unattributed_mm: float = 0.0
         self._print_used_cfs = False
+        self._last_target: int | None = None   # spool that was feeding at the previous poll
+        self._gap_mm: float = 0.0              # extruded during a CFS tool change, goes to the incoming tray
 
         # FilaMan Print Job for the print in progress (None when idle)
         self._job_id: int | None = None
@@ -369,9 +371,15 @@ class Driver(BaseDriver):
         if active and not was_active:
             self._print_used_cfs = False
             self._unattributed_mm = 0.0
-        target_spool_id = self._resolve_booking_target(box, rack or {}, active)
+            self._gap_mm = 0.0
+            self._last_target = None
+        slot, target_spool_id = self._resolve_booking_target(box, rack or {}, active)
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
+        # No tray feeding while a CFS print is under way: a tool change in progress.
+        in_tool_change = (
+            slot is None and self._has_cfs and active and self._print_used_cfs
+        )
 
         delta_mm = 0.0
         if self._last_filament_used_mm is None or filament_used_mm < self._last_filament_used_mm:
@@ -384,8 +392,20 @@ class Driver(BaseDriver):
         job_ended = was_active and not active
 
         if self._enable_consumption_tracking:
+            if target_spool_id is not None and self._gap_mm > 0 and active:
+                self._add_pending(target_spool_id, self._gap_mm)
+                self._gap_mm = 0.0
             if delta_mm > 0 and (active or was_active):
-                if target_spool_id is None:
+                if target_spool_id is not None:
+                    # The incoming tray also gets what was extruded during the tool change
+                    # (the constant ~14 mm load/prime seen between trays on the K2).
+                    self._add_pending(target_spool_id, delta_mm)
+                elif in_tool_change and self._last_target is not None:
+                    # First poll after the tray unloaded: still the outgoing spool's extrusion.
+                    self._add_pending(self._last_target, delta_mm)
+                elif in_tool_change:
+                    self._gap_mm += delta_mm
+                else:
                     # Unknown slot or no spool assigned: never guess a spool.
                     if self._unattributed_mm == 0.0:
                         logger.warning(
@@ -394,15 +414,14 @@ class Driver(BaseDriver):
                             self.printer_id,
                         )
                     self._unattributed_mm += delta_mm
-                else:
-                    self._pending_mm[target_spool_id] = (
-                        self._pending_mm.get(target_spool_id, 0.0) + delta_mm
-                    )
+            self._last_target = None if in_tool_change else target_spool_id
             for spool_id in list(self._pending_mm):
                 mm = self._pending_mm[spool_id]
                 if mm >= MIN_BOOK_DELTA_MM or not active or spool_id != target_spool_id:
                     await self._flush_pending(spool_id)
             if job_ended:
+                self._unattributed_mm += self._gap_mm
+                self._gap_mm = 0.0
                 if self._unattributed_mm > 0:
                     logger.warning(
                         "creality_cfs printer %s: %.1f mm extruded without a known spool were not booked",
@@ -416,8 +435,8 @@ class Driver(BaseDriver):
 
     def _resolve_booking_target(
         self, box: dict[str, Any], rack: dict[str, Any], printing: bool
-    ) -> int | None:
-        """Spool that is feeding right now, or None when it cannot be determined.
+    ) -> tuple[str | None, int | None]:
+        """(slot, spool) that is feeding right now; None where it cannot be determined.
 
         Only a slot that is positively active and has a spool assigned counts; there is
         no fallback to the previously active spool.
@@ -432,7 +451,10 @@ class Driver(BaseDriver):
                 rack.get("material_type")
             ):
                 slot = "255-0"
-        return self._slot_spools.get(slot) if slot else None
+        return slot, (self._slot_spools.get(slot) if slot else None)
+
+    def _add_pending(self, spool_id: int, mm: float) -> None:
+        self._pending_mm[spool_id] = self._pending_mm.get(spool_id, 0.0) + mm
 
     async def _flush_pending(self, spool_id: int) -> None:
         mm = self._pending_mm.get(spool_id, 0.0)
