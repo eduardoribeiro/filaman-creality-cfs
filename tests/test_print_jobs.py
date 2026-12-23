@@ -73,7 +73,8 @@ class FakeDriverMixin:
             for jid, j in d.jobs.items():
                 if j["status"] == "pending":
                     return {"id": jid, "filename": j["filename"], "booked_mm": j["booked_mm"],
-                            "used_g": dict(j["used_g"]), "has_plan": j.get("has_plan", False)}
+                            "used_g": dict(j["used_g"]), "has_plan": j.get("has_plan", False),
+                            "seen_mm": j.get("seen_mm"), "has_cfs": j.get("has_cfs", False)}
             return None
 
         async def create(filename, started_at):
@@ -85,6 +86,12 @@ class FakeDriverMixin:
         async def record(jid, spool_id, used_g, booked_mm):
             d.jobs[jid]["used_g"] = dict(used_g)
             d.jobs[jid]["booked_mm"] = booked_mm
+
+        async def save_progress(jid, seen_mm, has_cfs):
+            d.jobs[jid]["seen_mm"] = seen_mm
+            d.jobs[jid]["has_cfs"] = has_cfs
+
+        d._db_save_job_progress = save_progress
 
         async def finalize(jid, success, state):
             j = d.jobs[jid]
@@ -169,21 +176,72 @@ class PrintJobTests(FakeDriverMixin, unittest.TestCase):
         self.assertEqual(len(d.jobs), 1)
         self.assertEqual(d.jobs[1]["status"], "completed")
 
-    def test_restart_mid_print_resumes_job_and_books_downtime(self):
+    def restart(self, old, **cfg):
+        """A new driver instance on the same database, as after a plugin restart."""
+        d2 = self.make(**cfg)
+        d2.jobs, d2.deductions, d2.next_id = old.jobs, old.deductions, old.next_id
+        return d2
+
+    def test_restart_mid_print_resumes_job_without_booking_cfs_downtime(self):
         d = self.make()
         self.poll(d, "printing", 0)
         self.poll(d, "printing", 1000)
-        jobs, deductions = d.jobs, d.deductions
-        # Plugin restarts: new driver instance, same DB, print still going, +2000 mm during downtime.
-        d2 = self.make()
-        d2.jobs, d2.deductions, d2.next_id = jobs, deductions, 2
-        self.poll(d2, "printing", 3000)
+        booked_before = sum(g for _, g in d.deductions)
+        # Plugin restarts; the print goes on and 2000 mm are extruded while it is down.
+        d2 = self.restart(d)
+        self.poll(d2, "printing", 3000, "1B")
         self.assertEqual(len(d2.jobs), 1)            # resumed, not duplicated
         self.assertEqual(d2._job_id, 1)
-        self.assertAlmostEqual(sum(g for _, g in deductions), 9.0, places=2)   # downtime extrusion booked
-        self.poll(d2, "complete", 3000)
+        # On a CFS the tray may have changed meanwhile: the downtime is not booked to anyone.
+        self.assertAlmostEqual(sum(g for _, g in d2.deductions), booked_before, places=3)
+        self.poll(d2, "printing", 4000, "1B")        # watching again: booked to the live tray
+        self.assertAlmostEqual(d2.deductions[-1][1], 3.0, places=2)
+        self.assertEqual(d2.deductions[-1][0], 12)
+        self.poll(d2, "complete", 4000, "1B")
         self.assertEqual(d2.jobs[1]["status"], "completed")
-        self.assertAlmostEqual(sum(d2.jobs[1]["used_g"].values()), 9.0, places=2)
+
+    def test_restart_does_not_rebook_length_that_was_deliberately_skipped(self):
+        d = self.make()
+        d._slot_spools = {"0-0": 11}                 # tray 1D has no spool
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1D")         # 1000 mm skipped: unknown spool
+        self.assertEqual(d.deductions, [])
+        self.assertEqual(d.jobs[1]["seen_mm"], 1000.0)   # skipped length is persisted as seen
+        d2 = self.restart(d)
+        d2._slot_spools = {"0-0": 11, "1-0": 12}     # tray 1D got a spool assigned meanwhile
+        self.poll(d2, "printing", 1500, "1A")
+        self.assertEqual(d2.deductions, [])          # the old 1000 mm and the downtime stay unbooked
+        self.poll(d2, "printing", 1700, "1A")
+        self.assertEqual([s for s, _ in d2.deductions], [11])
+        self.assertAlmostEqual(d2.deductions[0][1], 0.6, places=3)   # only the 200 mm watched
+
+    def test_restart_on_toolhead_printer_books_downtime_after_last_accounted_length(self):
+        d = self.make()
+        d._has_cfs = False
+        d._slot_spools = {}                           # no spool yet: first 500 mm are skipped
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 500)
+        d2 = self.restart(d)
+        d2._has_cfs = False
+        d2._slot_spools = {"0-0": 11}                 # spool assigned while the plugin was down
+        self.poll(d2, "printing", 800)
+        # One spool is certain: book 500 -> 800 mm, but not the skipped 0 -> 500 mm.
+        self.assertEqual(len(d2.deductions), 1)
+        self.assertAlmostEqual(d2.deductions[0][1], 0.9, places=3)
+
+    def test_job_remembers_that_a_cfs_was_seen_even_if_it_is_not_reported_after_restart(self):
+        d = self.make()
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 500)
+        self.assertTrue(d.jobs[1]["has_cfs"])
+        booked = list(d.deductions)
+        d2 = self.restart(d)
+        d2._has_cfs = False                           # CFS not reported on the first poll
+        d2._slot_spools = {"0-0": 11}
+        self.poll(d2, "printing", 2500)
+        self.poll(d2, "printing", 3000)
+        self.assertTrue(d2._cfs_seen)
+        self.assertEqual(d2.deductions, booked)       # neither the downtime nor the glitch was booked
 
     def test_restart_after_print_ended_finalizes_stale_job(self):
         d = self.make()
@@ -397,3 +455,57 @@ class GatingTests(FakeDriverMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
+    def cfs_box(self, connected=True):
+        unit = {"state": "connect" if connected else "disconnect", "filament": "A"}
+        return {"T1": unit}
+
+    def test_cfs_not_reported_for_a_moment_books_nothing(self):
+        d = self.make()
+        d._rebuild_slots(self.cfs_box(), {}, None)    # the CFS is reported, as on a real poll
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        booked = list(d.deductions)
+        # The box drops out of Moonraker's status: not a single-toolhead printer.
+        d._rebuild_slots({}, {}, None)
+        self.assertFalse(d._has_cfs)
+        d._slot_spools = {"0-0": 11}                  # "0-0" is both CFS 1A and the toolhead index
+        self.poll(d, "printing", 2000, "1A")
+        self.assertEqual(d.deductions, booked)        # nothing went to "0-0"'s spool
+        # CFS is back: tracking continues on the live tray.
+        d._rebuild_slots(self.cfs_box(), {}, None)
+        self.poll(d, "printing", 2500, "1A")
+        self.assertGreater(len(d.deductions), len(booked))
+
+    def test_toolhead_printer_that_never_had_a_cfs_still_books(self):
+        d = self.make()
+        d._has_cfs = False
+        d._slot_spools = {"0-0": 11}
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 1000)
+        self.assertEqual([s for s, _ in d.deductions], [11])
+        self.assertFalse(d._cfs_seen)
+
+    def test_toolhead_slot_has_its_own_booking_index(self):
+        from creality_cfs.driver import TOOLHEAD_SLOT
+
+        d = self.make()
+        d._has_cfs = False
+        self.assertEqual(d._detect_active_slot_index({}), TOOLHEAD_SLOT)
+        self.assertNotEqual(TOOLHEAD_SLOT, "0-0")
+        d._cfs_seen = True
+        self.assertIsNone(d._detect_active_slot_index({}))
+
+    def test_cfs_seen_is_set_by_slot_rebuild_and_by_stored_slots(self):
+        from creality_cfs.driver import slot_no_implies_cfs
+
+        d = self.make()
+        d._cfs_seen = False
+        d._rebuild_slots(self.cfs_box(), {}, None)
+        self.assertTrue(d._cfs_seen)
+        self.assertFalse(slot_no_implies_cfs(0))      # the only slot of a toolhead printer
+        self.assertTrue(slot_no_implies_cfs(5))       # CFS tray
+        self.assertTrue(slot_no_implies_cfs(1000))    # external spool next to a CFS
+
