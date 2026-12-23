@@ -29,6 +29,16 @@ Which spool is booked:
 - CFS tool changes: between two trays every `filament` field reads `None` for ~20-25 s and the printer extrudes a constant ~14 mm while loading the new tray (K2 log). The first poll after the outgoing tray unloads still belongs to it; what is extruded during the gap is held and booked to the incoming tray. A gap that never resolves (print ends) is logged as unbooked.
 - If a booking fails (e.g. database error), the extruded length is kept and retried on the next poll instead of being dropped.
 
+### Printing from the external spool
+A print is either CFS or external, never both: the external spool has no feeder, so a job cannot swap between it and a CFS tray. To use it, uncheck *Enable CFS* for that print (Creality Print's send dialog, or the printer screen) and load the filament by hand (*Filament → Spool Holder*).
+
+- During such a print every CFS tray reads `None`. The plugin books to the spool assigned to the external slot (`255-0`) only when **no CFS tray was seen active during that print** and `filament_rack` reports a material or colour. Set the material/colour for the external spool on the printer screen, and assign a FilaMan spool to the external slot.
+- If `filament_rack` is not configured, or no spool is assigned to the external slot, nothing is booked (the plugin never guesses another spool) and the unbooked length is logged as a warning.
+- The "no tray was seen active" check is what stops a normal CFS tool change (all trays `None` for ~20 s) from being mistaken for the external spool.
+- If the external spool is fed through a spare CFS port instead (K2 with unused ports), the printer may report that port as an active tray. Assign the FilaMan spool to that slot and it is booked like any other tray; with no spool assigned, nothing is booked.
+
+This behaviour is based on how Moonraker reports a CFS print; booking from the external spool has not been confirmed on hardware yet.
+
 ## Print Jobs
 When a print starts the driver opens a FilaMan Print Job (status *Open*, source `api`) named after the G-code file. Each spool that is booked during the print (including CFS bay swaps) is added to the job with its grams. When the print ends:
 
