@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
@@ -198,6 +199,26 @@ def plan_check_note(check: dict[str, Any]) -> str:
         if s["flagged"]
     ]
     return text + (" Off-plan: " + "; ".join(odd) + "." if odd else "")
+
+
+def cfs_model_name(raw_type: Any) -> str:
+    """Name of the filament system a printer reports, for display.
+
+    The SparkX i7 reports ``box.type`` ("CFS-lite"); the K1 and K2 series report none,
+    and are always shown as a regular "CFS" (a CFS-C on a K1 cannot be told apart from a
+    regular CFS on the adapter kit).
+    """
+    text = str(raw_type or "").strip()
+    if not text:
+        return "CFS"
+    words = [w for w in re.split(r"[\s_\-]+", text) if w]
+    if not words:
+        return "CFS"
+    if words[0].lower() == "cfs":
+        if len(words) == 2 and len(words[1]) == 1:
+            return f"CFS-{words[1].upper()}"      # the K1-series CFS-C
+        return " ".join(["CFS", *(w.capitalize() for w in words[1:])])
+    return " ".join(w.capitalize() for w in words)
 
 
 # Moonraker print_stats.state -> the state names FilaMan's display feed understands.
@@ -1260,6 +1281,10 @@ class Driver(BaseDriver):
                         "humidity": _to_number(unit.get("dry_and_humidity")),
                         "temp": _to_number(unit.get("temperature")),
                         "serial": str(unit.get("sn") or unit_key),
+                        # Not used by FilaMan's own screens yet; the name of the CFS model
+                        # (a K1/K2 reports no type: a regular "CFS").
+                        "model_name": cfs_model_name(box.get("type")),
+                        "cfs_type": str(box.get("type") or "") or None,
                     }
                 )
 
