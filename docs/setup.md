@@ -72,6 +72,15 @@ A deviation is flagged (warning in the log and a "Plan check: ..." line in the j
 ### Slicer Link
 FilaMan's Slicer Link creates its own Open print per export. With this plugin running, completing it does not deduct a second time (FilaMan reuses the printer-booked consumption), but you will have two entries for the same print: discard the Slicer Link one, or set `enable_print_jobs` to `false` to keep only the Slicer Link entries. Set `enable_consumption_tracking` to `false` only if you want Slicer Link alone to deduct.
 
+### Slicer Link with Creality Print
+Creality Print writes OrcaSlicer-style G-code statistics, so FilaMan's Slicer Link script reads its files (checked on K1 and SparkX i7 exports: per-filament grams and mm, print time, printer model, job name).
+
+- **Where to put the command.** Creality Print has the same `post_process` setting as OrcaSlicer, in the process settings (reported location: *Process → Others → Post-processing scripts* with *Advanced* switched on, in the panel on the right). Save it in a user process preset; the setting is per preset, not global. Slicer Link commands are generated per printer, so keep one preset per printer or every job is logged to the same printer.
+- **Send vs. export.** Creality Print 6.x has been reported to skip post-processing when you use *Send Print*. If no job appears, export the G-code and upload that, to rule it out. (Reported by users, not verified here.)
+- **Slicer name.** The G-code header says `Creality_Print` (with an underscore), which Slicer Link does not recognise, so the job shows the slicer as "unknown". Only the label is affected; grams, time and filaments are read normally.
+- **Slot mapping.** Slicer Link maps filament *i* to the *i*-th active slot of the printer by default. On a CFS this is only right when the filament order in the slicer matches the physical trays. If you assign colours to other trays, use Slicer Link's `--map`.
+- **Do not compare totals with the model estimate.** On a multi-colour print the slicer's total includes the purge/flush. In a SparkX i7 export of a single object, about 54 g of model needed roughly 416 g in total across four filaments, most of it purge. The plugin books what Klipper reports as extruded, which includes purge, so large numbers on colour changes are expected.
+
 ## Live state in FilaMan
 The driver implements FilaMan's optional `get_display_state()` hook, so the display feed (`GET /api/v1/display`, the Display page and anything built on it) shows what the printer is doing right now, read from the last poll (no extra requests):
 - the tray that is feeding (`active_tray`, CFS unit × 4 + tray; none during a tool change, the toolhead or the external spool),
