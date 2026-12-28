@@ -8,6 +8,7 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Experimental CFS write-back is off by default
 - Booking and Print Job writes run outside the slot lock; poll-failure backoff with `last_error` in `health()`; optional Moonraker `api_key` (next release)
 - CFS tool-change gaps are attributed to the incoming tray and a missing slot never falls back to another spool (0.6.1)
+- Planned vs measured grams stored on the job (`plan_check`), large deviations flagged (0.7.0)
 
 ## Correctness & robustness
 3. Consumption is attributed to the slot active *at poll time*; tool changes between polls (default 5 s) can be misattributed. Subscribe to Moonraker's WebSocket (`notify_status_update`) and attribute per tool change.
@@ -19,7 +20,6 @@ Items are checked against the current driver; "done" items are listed so they ar
 9. Read CFS RFID tag data / remaining length per slot (`has_rfid` is `false` today) to auto-create/match spools and sync remaining weight.
 10. Real auto-match (`supports_auto_match`) by material + colour.
 11. More telemetry: print progress/ETA, temperatures, humidity alerts.
-12. Compare planned grams (from the slicer) with measured grams on the job and surface large deviations.
 13. Validate more models (K1C, K1 Max, Hi, Ender-3 V3, K2 Plus) and CFS Lite vs CFS differences.
 
 ## Quality

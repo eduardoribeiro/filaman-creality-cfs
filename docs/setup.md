@@ -31,6 +31,7 @@ Which spool is booked:
 - The slot that is positively active (CFS tray, or the toolhead on a printer without CFS) **and** has a spool assigned in FilaMan. If either is missing, nothing is booked and a warning is logged; the plugin never falls back to the last spool it saw.
 - With a CFS, if no tray is active during a print and an external spool is loaded (`filament_rack` reports material/colour), the external slot's spool is used. A gap between trays during a tool change is not treated as the external spool.
 - CFS tool changes: between two trays every `filament` field reads `None` for ~20-25 s and the printer extrudes a constant ~14 mm while loading the new tray (K2 log). The first poll after the outgoing tray unloads still belongs to it; what is extruded during the gap is held and booked to the incoming tray. A gap that never resolves (print ends) is logged as unbooked.
+- **CFS reported as disconnected for a moment:** once a CFS has been seen (or FilaMan holds CFS slots for the printer, or the open job saw one), "no CFS reported" is treated as a glitch and nothing is booked until it is reported again. Only a printer that never had a CFS books to its single toolhead slot. Internally that slot has its own booking index (`toolhead`) instead of `0-0`, which is also CFS 1A. The slot FilaMan stores and the plugin reports stays `0-0` (FilaMan's own toolhead convention), so existing assignments are untouched.
 - If a booking fails (e.g. database error), the extruded length is kept and retried on the next poll instead of being dropped.
 
 ### Printing from the external spool
@@ -54,12 +55,17 @@ When a print starts the driver opens a FilaMan Print Job (status *Open*, source 
 
 **No double deduction:** spools are deducted only by the live bookings. On completion FilaMan sees the printer-booked consumption and only records the grams on the job. Do not set the printer's *consumption by printer* option to "FilaMan books it" (`false`), or completion would deduct the planned grams again; leave it on *auto* or *printer*.
 
-If the plugin restarts mid-print it resumes the open job (same file) and books the filament extruded while it was down. A job left open by a previous run is closed when the printer is no longer printing.
+If the plugin restarts mid-print it resumes the open job (same file). The job stores the length that is accounted for (booked, or deliberately left unbooked because the slot or spool was unknown), and whether a CFS was seen. On a **CFS printer** the filament extruded while the plugin was down is **not booked**, because the tray may have changed in the meantime and the spool is not certain; a warning logs the length. On a single-toolhead printer the spool is certain, so what was extruded since the last accounted length is booked; length that was skipped before the restart is not booked afterwards. A job left open by a previous run is closed when the printer is no longer printing.
 
 ### Planned grams
 If Moonraker exposes the slicer's `filament_used_g` (Creality Print does), the job stores it in its `meta` (`planned`, `planned_total_g`) with the CFS slot from `box.map` and the spool currently assigned there. It is informational only: nothing is deducted from it, and spools on the job come from live tracking (auto-refill can switch slots mid-print when two slots share material and colour *as set on the printer*, so the active slot can differ from the plan).
 
 Colours are never used to match anything: slots map to spools through FilaMan's slot assignments, and the plan maps to slots through the printer's `box.map`. FilaMan colours may differ from the slicer/printer palette (e.g. the K2 only offers a fixed palette) without affecting tracking. For the same reason, the experimental write-back may not be able to show a custom FilaMan colour on the printer. On finish every spool on the job gets an explicit used-grams value (0 if nothing was extruded), so FilaMan can never fall back to a planned weight.
+
+### Plan check
+When a print **completes** and the job has a plan, the driver compares the planned grams with what was booked live and stores the result in `job.meta["plan_check"]` (totals plus one row per spool: planned, measured, deviation in g and %). It is informational: the deduction is always the measured grams.
+
+A deviation is flagged (warning in the log and a "Plan check: ..." line in the job's notes) only when it is large in both ways: the total is off by at least 15 % **and** 10 g, or a single spool by at least 25 % **and** 10 g. A spool that was used but is not in the plan (or planned but never used) is flagged by grams alone, since that usually means a wrong slot assignment in FilaMan or an unexpected auto-refill switch. Cancelled or failed prints are not compared, because they are partial by nature. The thresholds are constants in `driver.py`; the stored per-spool numbers are also the data for modelling purge waste later.
 
 ### Slicer Link
 FilaMan's Slicer Link creates its own Open print per export. With this plugin running, completing it does not deduct a second time (FilaMan reuses the printer-booked consumption), but you will have two entries for the same print: discard the Slicer Link one, or set `enable_print_jobs` to `false` to keep only the Slicer Link entries. Set `enable_consumption_tracking` to `false` only if you want Slicer Link alone to deduct.

@@ -34,6 +34,11 @@ CREALITY_MATERIAL_MAP: dict[str, str] = {
 }
 
 SLOT_LETTERS = ("A", "B", "C", "D")
+# Booking key of a single-toolhead printer's only slot. It is deliberately not "0-0": that
+# index is also CFS 1A, and FilaMan stores both in the same slot row (slot_no 0), so only
+# this key plus the "a CFS has been seen" guard keep the two apart when booking.
+TOOLHEAD_SLOT = "toolhead"
+TOOLHEAD_STORED_INDEX = "0-0"
 ACTIVE_PRINT_STATES = frozenset({"printing", "paused"})
 MIN_BOOK_DELTA_MM = 5.0
 # A failing poll is retried after poll_interval * 2**failures, capped here.
@@ -79,6 +84,11 @@ def _slot_name_to_index(name: str) -> str | None:
     return None
 
 
+def slot_no_implies_cfs(slot_no: int) -> bool:
+    """A printer slot other than slot 0 exists only on a CFS (trays 1-15, external 1000+)."""
+    return slot_no != 0
+
+
 def plan_from_metadata(
     planned_g: Any,
     tool_map: dict[str, Any] | None,
@@ -109,6 +119,80 @@ def plan_from_metadata(
             }
         )
     return plan
+
+
+# Plan check (finished prints only): a deviation is flagged only when it is large both
+# relative to the plan and in grams, so small spools and rounding never trigger it.
+PLAN_TOTAL_WARN_PCT = 15.0
+PLAN_TOTAL_WARN_G = 10.0
+PLAN_SPOOL_WARN_PCT = 25.0
+PLAN_SPOOL_WARN_G = 10.0
+
+
+def _deviation(planned_g: float, measured_g: float) -> tuple[float, float | None]:
+    """(grams, percent of plan); percent is None when nothing was planned."""
+    diff = round(measured_g - planned_g, 2)
+    return diff, (round(diff / planned_g * 100, 1) if planned_g > 0 else None)
+
+
+def compare_plan(plan: list[dict[str, Any]], used_g: dict[int, float]) -> dict[str, Any] | None:
+    """Slicer plan versus the grams booked live, overall and per spool.
+
+    None without a plan. A spool that was used but not planned (or planned but unused)
+    is usually a wrong slot assignment or an unexpected auto-refill switch, so it is
+    checked like any other deviation (percent is None, grams decide).
+    """
+    planned_total = sum(float(p.get("planned_g") or 0.0) for p in plan)
+    if planned_total <= 0:
+        return None
+    planned_by_spool: dict[int, float] = {}
+    for entry in plan:
+        spool_id = entry.get("spool_id")
+        if isinstance(spool_id, int):
+            planned_by_spool[spool_id] = planned_by_spool.get(spool_id, 0.0) + float(entry.get("planned_g") or 0.0)
+
+    spools = []
+    for spool_id in sorted(set(planned_by_spool) | {k for k, v in used_g.items() if v > 0}):
+        planned = planned_by_spool.get(spool_id, 0.0)
+        measured = float(used_g.get(spool_id, 0.0))
+        diff, pct = _deviation(planned, measured)
+        flagged = abs(diff) >= PLAN_SPOOL_WARN_G and (pct is None or abs(pct) >= PLAN_SPOOL_WARN_PCT)
+        spools.append(
+            {
+                "spool_id": spool_id,
+                "planned_g": round(planned, 2),
+                "measured_g": round(measured, 2),
+                "deviation_g": diff,
+                "deviation_pct": pct,
+                "flagged": flagged,
+            }
+        )
+    measured_total = sum(float(v) for v in used_g.values())
+    diff, pct = _deviation(planned_total, measured_total)
+    total_flagged = abs(diff) >= PLAN_TOTAL_WARN_G and pct is not None and abs(pct) >= PLAN_TOTAL_WARN_PCT
+    return {
+        "planned_total_g": round(planned_total, 2),
+        "measured_total_g": round(measured_total, 2),
+        "deviation_g": diff,
+        "deviation_pct": pct,
+        "flagged": total_flagged or any(s["flagged"] for s in spools),
+        "spools": spools,
+    }
+
+
+def plan_check_note(check: dict[str, Any]) -> str:
+    """One-line summary for the job's notes (used only when a deviation is flagged)."""
+    pct = check["deviation_pct"]
+    text = (
+        f"Plan check: {check['measured_total_g']:.1f} g measured vs {check['planned_total_g']:.1f} g planned"
+        f" ({check['deviation_g']:+.1f} g{'' if pct is None else f', {pct:+.1f}%'})."
+    )
+    odd = [
+        f"spool #{s['spool_id']} {s['measured_g']:.1f} g vs {s['planned_g']:.1f} g"
+        for s in check["spools"]
+        if s["flagged"]
+    ]
+    return text + (" Off-plan: " + "; ".join(odd) + "." if odd else "")
 
 
 def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
@@ -164,6 +248,9 @@ class Driver(BaseDriver):
         self._slot_spools: dict[str, int] = {}
         self._slot_meta: dict[str, dict[str, str]] = {}
         self._active_spool_id: int | None = None
+        # Sticky: once a CFS has been reported (or FilaMan has CFS slots for this printer),
+        # "no CFS reported" is a glitch, never a single-toolhead printer.
+        self._cfs_seen = False
 
         # Print job & filament consumption tracking
         self._print_state: str = "standby"
@@ -182,6 +269,7 @@ class Driver(BaseDriver):
         self._job_booked_mm: float = 0.0
         self._job_recovered = False
         self._job_plan_saved = False
+        self._job_progress_saved: tuple[float, bool] | None = None
 
     def validate_config(self) -> None:
         if not self._moonraker_url.startswith(("http://", "https://")):
@@ -239,6 +327,8 @@ class Driver(BaseDriver):
                     .options(selectinload(PrinterSlot.assignment))
                 )
                 for db_slot in result.scalars().all():
+                    if slot_no_implies_cfs(int(db_slot.slot_no)):
+                        self._cfs_seen = True
                     assignment = db_slot.assignment
                     if not assignment or not assignment.spool_id:
                         continue
@@ -386,7 +476,9 @@ class Driver(BaseDriver):
 
     def _detect_active_slot_index(self, box: dict[str, Any]) -> str | None:
         if not self._has_cfs:
-            return "0-0"
+            # A CFS that is briefly not reported must not fall back to the toolhead
+            # slot ("0-0" is also CFS 1A): once a CFS has been seen, nothing is booked.
+            return None if self._cfs_seen else TOOLHEAD_SLOT
         for ams_id in range(4):
             unit = box.get(f"T{ams_id + 1}")
             if not isinstance(unit, dict) or unit.get("state") != "connect":
@@ -499,6 +591,8 @@ class Driver(BaseDriver):
 
         if job_ended and self._job_id is not None:
             await self._close_job(new_state)
+        elif self._job_id is not None:
+            await self._persist_job_progress()
 
     def _resolve_booking_target(
         self, box: dict[str, Any], rack: dict[str, Any], printing: bool
@@ -518,6 +612,8 @@ class Driver(BaseDriver):
                 rack.get("material_type")
             ):
                 slot = "255-0"
+        if slot == TOOLHEAD_SLOT:
+            return slot, self._slot_spools.get(TOOLHEAD_STORED_INDEX)
         return slot, (self._slot_spools.get(slot) if slot else None)
 
     def _add_pending(self, spool_id: int, mm: float) -> None:
@@ -546,13 +642,34 @@ class Driver(BaseDriver):
     async def _open_job(self, filename: str, used_mm: float, duration_s: float) -> None:
         existing = await self._db_find_pending_job()
         if existing is not None:
-            if existing["filename"] == filename and used_mm >= existing["booked_mm"]:
+            seen_mm = existing.get("seen_mm")
+            if seen_mm is None:
+                seen_mm = existing["booked_mm"]   # job written by an older version
+            if existing["filename"] == filename and used_mm >= seen_mm:
                 self._job_id = existing["id"]
                 self._job_used_g = existing["used_g"]
                 self._job_booked_mm = existing["booked_mm"]
                 self._job_plan_saved = existing["has_plan"]
-                # Resume from what was booked so extrusion during downtime is not lost.
-                self._last_filament_used_mm = existing["booked_mm"]
+                self._job_progress_saved = (float(seen_mm), bool(existing.get("has_cfs")))
+                if existing.get("has_cfs"):
+                    self._cfs_seen = True
+                downtime_mm = max(0.0, used_mm - seen_mm)
+                if self._has_cfs or self._cfs_seen:
+                    # With a CFS the tray may have changed while we were not watching, so the
+                    # spool is not certain: start from the current counter and book nothing for
+                    # the downtime (same for length that was deliberately left unbooked).
+                    self._last_filament_used_mm = used_mm
+                    if downtime_mm > 0:
+                        logger.warning(
+                            "creality_cfs printer %s: %.1f mm extruded while the plugin was not "
+                            "running were not booked (the active spool is not certain)",
+                            self.printer_id,
+                            downtime_mm,
+                        )
+                else:
+                    # A single toolhead has one spool: book what was extruded since the last
+                    # length that was accounted for (booked or deliberately skipped).
+                    self._last_filament_used_mm = seen_mm
                 logger.info(
                     "creality_cfs printer %s resumed print job #%s", self.printer_id, self._job_id
                 )
@@ -563,12 +680,14 @@ class Driver(BaseDriver):
         self._job_plan_saved = False
         self._job_used_g = {}
         self._job_booked_mm = 0.0
+        self._job_progress_saved = None
 
     async def _close_job(self, end_state: str) -> None:
         job_id = self._job_id
         self._job_id = None
         self._job_used_g = {}
         self._job_booked_mm = 0.0
+        self._job_progress_saved = None
         if job_id is not None:
             await self._db_finalize_job(job_id, end_state == "complete", end_state)
 
@@ -577,6 +696,37 @@ class Driver(BaseDriver):
         existing = await self._db_find_pending_job()
         if existing is not None:
             await self._db_finalize_job(existing["id"], state == "complete", state)
+
+    def _accounted_mm(self) -> float:
+        """Counter value up to which every millimetre is booked or deliberately skipped.
+
+        Length still waiting to be booked (pending, or held for the incoming tray) is not
+        accounted for, so a restart cannot lose it or count it twice.
+        """
+        used = self._last_filament_used_mm or 0.0
+        return max(0.0, used - sum(self._pending_mm.values()) - self._gap_mm)
+
+    async def _persist_job_progress(self) -> None:
+        """Store the accounted counter value (and whether a CFS was seen) on the open job,
+        so a restart resumes from it instead of guessing from the booked length."""
+        if self._job_id is None:
+            return
+        progress = (round(self._accounted_mm(), 1), self._has_cfs or self._cfs_seen)
+        if progress == self._job_progress_saved:
+            return
+        self._job_progress_saved = progress
+        await self._db_save_job_progress(self._job_id, progress[0], progress[1])
+
+    async def _db_save_job_progress(self, job_id: int, seen_mm: float, has_cfs: bool) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                job.meta = {**(job.meta or {}), "seen_mm": seen_mm, "has_cfs": has_cfs}
+                await db.commit()
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s failed to save job progress: %s", self.printer_id, exc)
 
     async def _record_job_usage(self, spool_id: int) -> None:
         if self._job_id is None:
@@ -635,6 +785,8 @@ class Driver(BaseDriver):
                         "booked_mm": float(meta.get("booked_mm") or 0.0),
                         "used_g": {int(k): float(v) for k, v in (meta.get("used_g") or {}).items()},
                         "has_plan": bool(meta.get("planned")),
+                        "seen_mm": float(meta["seen_mm"]) if meta.get("seen_mm") is not None else None,
+                        "has_cfs": bool(meta.get("has_cfs")),
                     }
         except Exception as exc:
             logger.warning("creality_cfs printer %s job lookup failed: %s", self.printer_id, exc)
@@ -698,6 +850,15 @@ class Driver(BaseDriver):
                 job.meta = {**(job.meta or {}), "end_state": end_state}
                 if not success:
                     job.notes = f"Print ended in state '{end_state}'"
+                else:
+                    # Only a finished print is comparable: a cancelled one is partial by nature.
+                    check = compare_plan((job.meta or {}).get("planned") or [], used)
+                    if check is not None:
+                        job.meta = {**job.meta, "plan_check": check}
+                        if check["flagged"]:
+                            note = plan_check_note(check)
+                            job.notes = f"{job.notes}\n{note}" if job.notes else note
+                            logger.warning("creality_cfs printer %s job #%s: %s", self.printer_id, job_id, note)
                 if not success and sum(used.values()) <= 0:
                     await cancel_job(db, job)
                     return
@@ -898,6 +1059,7 @@ class Driver(BaseDriver):
 
         if connected_boxes:
             self._has_cfs = True
+            self._cfs_seen = True
             ext_idx = "255-0"
             ext_meta = self._slot_meta.get(ext_idx, {})
             ext_color = _parse_creality_color(rack.get("color_value")) or ext_meta.get("color", "")
