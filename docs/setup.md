@@ -70,6 +70,14 @@ A deviation is flagged (warning in the log and a "Plan check: ..." line in the j
 ### Slicer Link
 FilaMan's Slicer Link creates its own Open print per export. With this plugin running, completing it does not deduct a second time (FilaMan reuses the printer-booked consumption), but you will have two entries for the same print: discard the Slicer Link one, or set `enable_print_jobs` to `false` to keep only the Slicer Link entries. Set `enable_consumption_tracking` to `false` only if you want Slicer Link alone to deduct.
 
+## Live state in FilaMan
+The driver implements FilaMan's optional `get_display_state()` hook, so the display feed (`GET /api/v1/display`, the Display page and anything built on it) shows what the printer is doing right now, read from the last poll (no extra requests):
+- the tray that is feeding (`active_tray`, CFS unit × 4 + tray; none during a tool change, the toolhead or the external spool),
+- job name, progress, layer, elapsed time, an estimated remaining time (from the progress so far, shown after the first 2 %) and the grams booked so far,
+- nozzle and bed temperatures with their targets, and the state (`RUNNING`, `PAUSE`, `FINISH`, `FAILED`, `IDLE`).
+
+FilaMan's own *Print Jobs* page does not show live data; it only lists the job and, when the print ends, its spools and grams.
+
 ## Tested hardware
 | Printer | Setup | Status |
 |---|---|---|

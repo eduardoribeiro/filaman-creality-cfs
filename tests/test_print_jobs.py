@@ -771,5 +771,103 @@ class FinalizeWiringTests(FakeDriverMixin, unittest.TestCase):
         self.assertNotIn("plan_check", job.meta)
 
 
+class DisplayStateTests(FakeDriverMixin, unittest.TestCase):
+    STATS = {
+        "state": "printing",
+        "filename": "3DBenchy.stl_PLA_54m23s.gcode",
+        "print_duration": 600.0,
+        "total_duration": 700.4,
+    }
+    SDCARD = {"progress": 0.25, "layer": 60, "layer_count": 240}
+    NOZZLE = {"temperature": 219.6, "target": 220.0}
+    BED = {"temperature": 50.2, "target": 50.0}
+
+    def build(self, stats=None, sdcard=None, slot="1-3", grams=4.2):
+        from creality_cfs.driver import build_display_state
+
+        return build_display_state(
+            print_stats={**self.STATS, **(stats or {})},
+            sdcard=self.SDCARD if sdcard is None else sdcard,
+            extruder=self.NOZZLE,
+            heater_bed=self.BED,
+            active_slot=slot,
+            filament_grams=grams,
+        )
+
+    def test_active_tray_number_is_unit_times_four_plus_tray(self):
+        from creality_cfs.driver import active_tray_number
+
+        self.assertEqual(active_tray_number("0-0"), 0)
+        self.assertEqual(active_tray_number("1-3"), 7)      # CFS 2, tray D
+        for none in (None, "", "toolhead", "255-0", "1000-0", "1-9", "x-y"):
+            self.assertIsNone(active_tray_number(none), none)
+
+    def test_running_print_reports_progress_eta_temperatures_and_tray(self):
+        out = self.build()
+        self.assertEqual(out["state"], "RUNNING")
+        self.assertEqual(out["active_tray"], 7)
+        job = out["job"]
+        self.assertEqual(job["name"], "3DBenchy.stl_PLA_54m23s")
+        self.assertEqual(job["progress"], 25)
+        self.assertEqual((job["layer"], job["total_layers"]), (60, 240))
+        self.assertEqual(job["elapsed_seconds"], 700)
+        self.assertEqual(job["remaining_seconds"], 1800)    # 600 s printed for 25 %
+        self.assertEqual(job["filament_grams"], 4.2)
+        self.assertEqual(out["temperatures"], {"nozzle": 220, "nozzle_target": 220, "bed": 50, "bed_target": 50})
+
+    def test_no_eta_in_the_first_moments(self):
+        out = self.build(sdcard={"progress": 0.005})
+        self.assertIsNone(out["job"]["remaining_seconds"])
+        self.assertEqual(out["job"]["progress"], 0)         # rounded, not made up
+
+    def test_gap_between_trays_has_no_active_tray(self):
+        self.assertNotIn("active_tray", self.build(slot=None))
+
+    def test_toolhead_and_external_have_no_tray_number(self):
+        self.assertNotIn("active_tray", self.build(slot="toolhead"))
+        self.assertNotIn("active_tray", self.build(slot="255-0"))
+
+    def test_paused_keeps_the_tray_and_is_reported_as_pause(self):
+        out = self.build(stats={"state": "paused"})
+        self.assertEqual(out["state"], "PAUSE")
+        self.assertEqual(out["active_tray"], 7)
+
+    def test_idle_has_no_job_and_no_tray(self):
+        out = self.build(stats={"state": "standby", "filename": ""}, sdcard={"progress": 0.0}, slot=None, grams=None)
+        self.assertEqual(out["state"], "IDLE")
+        self.assertEqual(out["job"]["name"], "")
+        self.assertIsNone(out["job"]["progress"])
+        self.assertNotIn("active_tray", out)
+
+    def test_finished_print_shows_100_percent_and_no_tray(self):
+        out = self.build(stats={"state": "complete"}, sdcard={"progress": 0.97, "layer": 240, "layer_count": 240}, slot=None)
+        self.assertEqual(out["state"], "FINISH")
+        self.assertEqual(out["job"]["progress"], 100)
+        self.assertIsNone(out["job"]["remaining_seconds"])
+        self.assertNotIn("active_tray", out)
+
+    def test_missing_objects_give_empty_values_not_errors(self):
+        from creality_cfs.driver import build_display_state
+
+        out = build_display_state(
+            print_stats={}, sdcard={}, extruder={}, heater_bed={}, active_slot=None, filament_grams=None
+        )
+        self.assertEqual(out["state"], "IDLE")
+        self.assertEqual(out["temperatures"], {"nozzle": None, "nozzle_target": None, "bed": None, "bed_target": None})
+
+    def test_driver_serves_the_cached_state_and_tracks_the_connection(self):
+        d = self.make()
+        self.assertIsNone(run(d.get_display_state()))       # nothing polled yet
+        box = {"T1": {"state": "connect", "filament": "D"}}
+        status = {"virtual_sdcard": self.SDCARD, "extruder": self.NOZZLE, "heater_bed": self.BED}
+        d._update_display_state(status, self.STATS, box)
+        d._connected = True
+        state = run(d.get_display_state())
+        self.assertEqual(state["active_tray"], 3)           # CFS 1, tray D
+        self.assertTrue(state["connected"])
+        d._connected = False                                 # a failed poll flips it at once
+        self.assertFalse(run(d.get_display_state())["connected"])
+
+
 if __name__ == "__main__":
     unittest.main()
