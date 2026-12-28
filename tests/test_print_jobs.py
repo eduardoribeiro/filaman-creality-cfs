@@ -987,5 +987,40 @@ class PlannedRowsTests(unittest.TestCase):
         self.assertEqual(planned_usage_rows([{"spool_id": None, "planned_g": 4.0}], set()), [])
 
 
+class CfsModelNameTests(FakeDriverMixin, unittest.TestCase):
+    def test_printers_that_report_no_type_are_a_regular_cfs(self):
+        from creality_cfs.driver import cfs_model_name
+
+        for raw in (None, "", "   ", "-", 0):
+            self.assertEqual(cfs_model_name(raw), "CFS", repr(raw))
+
+    def test_reported_types_are_shown_as_creality_names_them(self):
+        from creality_cfs.driver import cfs_model_name
+
+        self.assertEqual(cfs_model_name("CFS-lite"), "CFS Lite")        # SparkX i7
+        self.assertEqual(cfs_model_name("cfs_mini"), "CFS Mini")
+        self.assertEqual(cfs_model_name("CFS-Nano"), "CFS Nano")
+        self.assertEqual(cfs_model_name("CFS"), "CFS")
+        self.assertEqual(cfs_model_name("cfs-c"), "CFS-C")
+
+    def test_a_type_that_does_not_start_with_cfs_is_kept(self):
+        from creality_cfs.driver import cfs_model_name
+
+        self.assertEqual(cfs_model_name("smart-box"), "Smart Box")
+
+    def test_every_unit_carries_the_model_name(self):
+        d = self.make()
+        unit = {"state": "connect", "filament": "None", "sn": "123"}
+        d._rebuild_slots({"T1": unit, "T2": dict(unit, sn="456"), "type": "CFS-lite"}, {}, None)
+        self.assertEqual([u["model_name"] for u in d._ams_units], ["CFS Lite", "CFS Lite"])
+        self.assertEqual({u["cfs_type"] for u in d._ams_units}, {"CFS-lite"})
+
+    def test_k2_style_box_without_type_is_a_cfs(self):
+        d = self.make()
+        d._rebuild_slots({"T1": {"state": "connect", "filament": "None"}}, {}, None)
+        self.assertEqual(d._ams_units[0]["model_name"], "CFS")
+        self.assertIsNone(d._ams_units[0]["cfs_type"])
+
+
 if __name__ == "__main__":
     unittest.main()

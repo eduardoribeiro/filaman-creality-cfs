@@ -80,6 +80,9 @@ The driver implements FilaMan's optional `get_display_state()` hook, so the disp
 
 FilaMan's own *Print Jobs* page does not show live data; it only lists the job and, when the print ends, its spools and grams.
 
+## CFS model name
+Each CFS unit in the plugin's slot summary (`ams_units`) carries `model_name` and `cfs_type`. The SparkX i7 reports `box.type` (for example `CFS-lite`, shown as **CFS Lite**). The K2 reports no type, and the K1 is assumed not to either: both are always shown as a regular **CFS**, because a CFS-C cannot be told apart from a regular CFS on the K1 adapter kit. FilaMan's own screens still label every unit "AMS A", "AMS B", ... and ignore these fields; they are there for when FilaMan lets a driver name its units.
+
 ## Tested hardware
 | Printer | Setup | Status |
 |---|---|---|
