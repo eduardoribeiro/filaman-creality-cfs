@@ -20,6 +20,12 @@
         "title": "Moonraker URL",
         "description": "Base URL of Moonraker, e.g. http://192.168.0.229:7125"
       },
+      "api_key": {
+        "type": "string",
+        "title": "Moonraker API Key (optional)",
+        "description": "Only needed if Moonraker requires authentication. Sent as the X-Api-Key header over the Moonraker URL (plain http on a LAN is not encrypted). Leave empty for a stock Creality printer.",
+        "format": "password"
+      },
       "enable_consumption_tracking": {
         "type": "boolean",
         "title": "Track Consumption Live",
