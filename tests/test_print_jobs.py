@@ -197,9 +197,10 @@ class PrintJobTests(FakeDriverMixin, unittest.TestCase):
         # On a CFS the tray may have changed meanwhile: the downtime is not booked to anyone.
         self.assertAlmostEqual(sum(g for _, g in d2.deductions), booked_before, places=3)
         self.poll(d2, "printing", 4000, "1B")        # watching again: booked to the live tray
-        self.assertAlmostEqual(d2.deductions[-1][1], 3.0, places=2)
+        self.assertAlmostEqual(d2.deductions[-1][1], 2.82, places=2)   # 60 mm held back
         self.assertEqual(d2.deductions[-1][0], 12)
         self.poll(d2, "complete", 4000, "1B")
+        self.assertAlmostEqual(d2.deductions[-1][1], 0.18, places=2)   # released at the end
         self.assertEqual(d2.jobs[1]["status"], "completed")
 
     def test_restart_does_not_rebook_length_that_was_deliberately_skipped(self):
@@ -215,7 +216,8 @@ class PrintJobTests(FakeDriverMixin, unittest.TestCase):
         self.assertEqual(d2.deductions, [])          # the old 1000 mm and the downtime stay unbooked
         self.poll(d2, "printing", 1700, "1A")
         self.assertEqual([s for s, _ in d2.deductions], [11])
-        self.assertAlmostEqual(d2.deductions[0][1], 0.6, places=3)   # only the 200 mm watched
+        self.poll(d2, "complete", 1700, "1A")
+        self.assertAlmostEqual(sum(g for _, g in d2.deductions), 0.6, places=3)   # only the 200 mm watched
 
     def test_restart_on_toolhead_printer_books_downtime_after_last_accounted_length(self):
         d = self.make()
@@ -302,8 +304,9 @@ class PlanTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d, "printing", 2000, sdcard=K2_SDCARD)
         self.assertEqual(len(d.plans), 1)
         self.assertEqual(len(d.plans[0][1]), 8)
-        # Deductions come only from live extrusion (1000-mm chunks), never from the plan.
-        self.assertAlmostEqual(sum(g for _, g in d.deductions), 6.0, places=2)
+        # Deductions come only from live extrusion, never from the plan (the last 60 mm
+        # of the feeding tray are held back until the tray changes or the print ends).
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), 5.82, places=2)
 
     def test_resumed_job_with_plan_does_not_resave(self):
         d = self.make()
@@ -363,7 +366,8 @@ class AttributionTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d, "printing", 0, "1A")
         self.poll(d, "printing", 500, "1A")
         self.poll(d, "complete", 497, "1A")              # final retraction: -3 mm
-        self.assertEqual(d.booked_mm, [(11, 500.0)])
+        self.assertEqual(sum(mm for _, mm in d.booked_mm), 500.0)
+        self.assertEqual({spool for spool, _ in d.booked_mm}, {11})
 
     def test_active_slot_without_assigned_spool_is_skipped(self):
         d = self.make(enable_print_jobs=False)
@@ -381,7 +385,9 @@ class AttributionTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d, "printing", 200, "1A")             # fails
         self.assertEqual(d.booked_mm, [])
         self.poll(d, "printing", 250, "1A")             # succeeds with everything extruded so far
-        self.assertEqual(d.booked_mm, [(11, 250.0)])
+        self.assertEqual(d.booked_mm, [(11, 190.0)])    # 60 mm are held back
+        self.poll(d, "complete", 250, "1A")
+        self.assertEqual(sum(mm for _, mm in d.booked_mm), 250.0)
 
     def test_failed_final_booking_is_retried_after_print_ends(self):
         d = self.make(enable_print_jobs=False)
@@ -603,13 +609,16 @@ class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
         d._rebuild_slots(self.cfs_box(), {}, None)    # the CFS is reported, as on a real poll
         self.poll(d, "printing", 0, "1A")
         self.poll(d, "printing", 1000, "1A")
-        booked = list(d.deductions)
+        booked_g = sum(g for _, g in d.deductions)    # 940 mm; 60 mm are held for tray 1A
         # The box drops out of Moonraker's status: not a single-toolhead printer.
         d._rebuild_slots({}, {}, None)
         self.assertFalse(d._has_cfs)
         d._slot_spools = {"0-0": 11}                  # "0-0" is both CFS 1A and the toolhead index
         self.poll(d, "printing", 2000, "1A")
-        self.assertEqual(d.deductions, booked)        # nothing went to "0-0"'s spool
+        # Only what tray 1A really fed before the glitch is released; the 1000 mm
+        # extruded while the CFS is not reported are not booked to "0-0"'s spool.
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), booked_g + 0.18, places=3)
+        booked = list(d.deductions)
         # CFS is back: tracking continues on the live tray.
         d._rebuild_slots(self.cfs_box(), {}, None)
         self.poll(d, "printing", 2500, "1A")
@@ -867,6 +876,115 @@ class DisplayStateTests(FakeDriverMixin, unittest.TestCase):
         self.assertTrue(state["connected"])
         d._connected = False                                 # a failed poll flips it at once
         self.assertFalse(run(d.get_display_state())["connected"])
+
+
+class RetractAndFirstLoadTests(FakeDriverMixin, unittest.TestCase):
+    def per_spool(self, d):
+        totals = {}
+        for spool, mm in d.booked_mm:
+            totals[spool] = totals.get(spool, 0.0) + mm
+        return totals
+
+    def test_pull_back_before_a_tool_change_is_not_charged_to_the_outgoing_spool(self):
+        # As seen on the K2: 1875.7 -> 1839.8 mm (-35.9) while the tray still feeds, then the
+        # tray reports None, the new tray loads 14 mm and prints on.
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        self.poll(d, "printing", 1040, "1A")
+        self.poll(d, "printing", 1004, "1A")             # pulled back 36 mm
+        self.poll(d, "printing", 1004, "None")           # tool change in progress
+        self.poll(d, "printing", 1018, "1B")             # +14 mm load, new tray reports in
+        self.poll(d, "printing", 1100, "1B")
+        self.poll(d, "complete", 1100, "1B")
+        totals = self.per_spool(d)
+        self.assertAlmostEqual(totals[11], 1004.0, places=1)   # net length, not 1040
+        self.assertAlmostEqual(totals[12], 96.0, places=1)     # its 14 mm load + 82 mm printed
+
+    def test_pull_back_seen_after_the_tray_already_reports_none(self):
+        # Second change in the K2 log: the drop is only visible once the tray reads None.
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        self.poll(d, "printing", 960, "None")            # -40 mm and the tray is already gone
+        self.poll(d, "printing", 974, "1B")
+        self.poll(d, "complete", 974, "1B")
+        totals = self.per_spool(d)
+        self.assertAlmostEqual(totals[11], 960.0, places=1)
+        self.assertAlmostEqual(totals[12], 14.0, places=1)
+
+    def test_pull_back_larger_than_the_held_length_is_only_logged(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")             # 940 booked, 60 held
+        self.poll(d, "printing", 900, "1A")              # 100 mm back: more than is held
+        self.poll(d, "complete", 900, "1A")
+        self.assertAlmostEqual(self.per_spool(d)[11], 940.0, places=1)
+
+    def test_new_print_resets_the_counter_without_crediting(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 500, "1A")
+        self.poll(d, "complete", 497, "1A")
+        self.poll(d, "standby", 0, "None")
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 300, "1A")
+        self.poll(d, "complete", 300, "1A")
+        self.assertAlmostEqual(self.per_spool(d)[11], 800.0, places=1)
+
+    def test_first_trays_own_load_is_booked_to_it_without_a_warning(self):
+        import logging
+
+        from creality_cfs import driver as drv
+
+        d = self.make(enable_print_jobs=False)
+        records = []
+        handler = logging.Handler(level=logging.WARNING)
+        handler.emit = records.append
+        drv.logger.addHandler(handler)
+        self.addCleanup(drv.logger.removeHandler, handler)
+        self.poll(d, "printing", 0, "None")              # print started, no tray reports yet
+        self.poll(d, "printing", 14, "None")             # the first tray loads
+        self.poll(d, "printing", 14, "1A")
+        self.poll(d, "printing", 500, "1A")
+        self.poll(d, "complete", 500, "1A")
+        self.assertEqual([r.getMessage() for r in records], [])
+        self.assertAlmostEqual(self.per_spool(d)[11], 500.0, places=1)
+
+    def test_extrusion_with_no_tray_at_all_is_still_not_booked(self):
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "None")              # no tray, no external spool configured
+        self.poll(d, "printing", 400, "None")
+        self.poll(d, "complete", 400, "None")
+        self.assertEqual(d.booked_mm, [])
+
+
+class PlannedRowsTests(unittest.TestCase):
+    PLAN = [
+        {"index": 2, "tool": "T1C", "slot": "T1C", "spool_id": 9, "planned_g": 3.82},
+        {"index": 3, "tool": "T1D", "slot": "T1D", "spool_id": 11, "planned_g": 5.13},
+        {"index": 6, "tool": "T2C", "slot": "T2C", "spool_id": 15, "planned_g": 1.93},
+        {"index": 7, "tool": "T2D", "slot": "T2D", "spool_id": 15, "planned_g": 0.5},
+        {"index": 5, "tool": "T2B", "slot": "T2B", "spool_id": None, "planned_g": 2.0},
+    ]
+
+    def test_one_row_per_planned_spool_with_its_grams(self):
+        from creality_cfs.driver import planned_usage_rows
+
+        rows = dict(planned_usage_rows(self.PLAN, set()))
+        self.assertEqual(rows, {9: 3.82, 11: 5.13, 15: 2.43})   # two tools on one spool add up
+
+    def test_spools_that_already_have_a_row_are_left_alone(self):
+        from creality_cfs.driver import planned_usage_rows
+
+        rows = dict(planned_usage_rows(self.PLAN, {11}))
+        self.assertNotIn(11, rows)
+        self.assertEqual(set(rows), {9, 15})
+
+    def test_tool_without_a_spool_gets_no_row(self):
+        from creality_cfs.driver import planned_usage_rows
+
+        self.assertEqual(planned_usage_rows([{"spool_id": None, "planned_g": 4.0}], set()), [])
 
 
 if __name__ == "__main__":

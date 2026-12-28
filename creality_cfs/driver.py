@@ -41,6 +41,11 @@ TOOLHEAD_SLOT = "toolhead"
 TOOLHEAD_STORED_INDEX = "0-0"
 ACTIVE_PRINT_STATES = frozenset({"printing", "paused"})
 MIN_BOOK_DELTA_MM = 5.0
+# Before a tool change the printer pulls 30-40 mm of filament back into the CFS and
+# Klipper's ``filament_used`` drops by that much. The pulled-back length was never
+# consumed, so the active tray keeps this much unbooked until the next tray takes over,
+# and the pull-back is taken off it instead of being charged to the spool.
+RETRACT_RESERVE_MM = 60.0
 # A failing poll is retried after poll_interval * 2**failures, capped here.
 BACKOFF_MAX_S = 30
 MAX_ERROR_LEN = 200
@@ -269,6 +274,23 @@ def build_display_state(
     if tray is not None and state in ("printing", "paused"):
         state_out["active_tray"] = tray
     return state_out
+
+
+def planned_usage_rows(
+    plan: list[dict[str, Any]], existing_spool_ids: set[int | None]
+) -> list[tuple[int, float]]:
+    """(spool, planned grams) for planned spools that have no usage row on the job yet.
+
+    Shown in FilaMan's "Planned" column from the start of the print. Never used for
+    deduction: ``usage_override`` sends the real grams for every usage at the end.
+    """
+    rows: dict[int, float] = {}
+    for item in plan:
+        spool_id = item.get("spool_id")
+        if spool_id is None or spool_id in existing_spool_ids:
+            continue
+        rows[int(spool_id)] = rows.get(int(spool_id), 0.0) + float(item.get("planned_g") or 0.0)
+    return [(spool_id, round(grams, 2)) for spool_id, grams in rows.items()]
 
 
 def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
@@ -643,13 +665,21 @@ class Driver(BaseDriver):
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
         # No tray feeding while a CFS print is under way: a tool change in progress.
-        in_tool_change = (
-            slot is None and self._has_cfs and active and self._print_used_cfs
-        )
+        # Includes the moment before the first tray reports as active: its own ~14 mm
+        # load arrives then and belongs to that tray, like every later tool change.
+        in_tool_change = slot is None and self._has_cfs and active
 
         delta_mm = 0.0
-        if self._last_filament_used_mm is None or filament_used_mm < self._last_filament_used_mm:
-            # First sample, or Klipper reset the counter for a new print.
+        if self._last_filament_used_mm is None:
+            self._last_filament_used_mm = filament_used_mm
+        elif filament_used_mm < self._last_filament_used_mm:
+            if was_active and active:
+                # Filament pulled back before a tool change: never consumed.
+                self._credit_back(
+                    target_spool_id if target_spool_id is not None else self._last_target,
+                    self._last_filament_used_mm - filament_used_mm,
+                )
+            # Otherwise Klipper reset the counter for a new print.
             self._last_filament_used_mm = filament_used_mm
         else:
             delta_mm = filament_used_mm - self._last_filament_used_mm
@@ -683,8 +713,14 @@ class Driver(BaseDriver):
             self._last_target = None if in_tool_change else target_spool_id
             for spool_id in list(self._pending_mm):
                 mm = self._pending_mm[spool_id]
-                if mm >= MIN_BOOK_DELTA_MM or not active or spool_id != target_spool_id:
+                if not active or spool_id != target_spool_id:
                     await self._flush_pending(spool_id)
+                    continue
+                # A CFS tray that is feeding: hold back the last stretch, which the
+                # printer may pull back before the next tool change.
+                reserve = RETRACT_RESERVE_MM if self._print_used_cfs else 0.0
+                if mm - reserve >= MIN_BOOK_DELTA_MM:
+                    await self._flush_pending(spool_id, keep_mm=reserve)
             if job_ended:
                 self._unattributed_mm += self._gap_mm
                 self._gap_mm = 0.0
@@ -726,16 +762,39 @@ class Driver(BaseDriver):
     def _add_pending(self, spool_id: int, mm: float) -> None:
         self._pending_mm[spool_id] = self._pending_mm.get(spool_id, 0.0) + mm
 
-    async def _flush_pending(self, spool_id: int) -> None:
-        mm = self._pending_mm.get(spool_id, 0.0)
-        if mm <= 0.1:
+    def _credit_back(self, spool_id: int | None, mm: float) -> None:
+        """Take filament the printer pulled back off the spool's unbooked length."""
+        if spool_id is None or mm <= 0:
+            return
+        have = self._pending_mm.get(spool_id, 0.0)
+        taken = min(have, mm)
+        if have - taken > 0.1:
+            self._pending_mm[spool_id] = have - taken
+        else:
             self._pending_mm.pop(spool_id, None)
+        if mm - taken > 1.0:
+            logger.info(
+                "creality_cfs printer %s: %.1f mm pulled back from spool %s was already booked",
+                self.printer_id,
+                mm - taken,
+                spool_id,
+            )
+
+    async def _flush_pending(self, spool_id: int, keep_mm: float = 0.0) -> None:
+        mm = self._pending_mm.get(spool_id, 0.0) - keep_mm
+        if mm <= 0.1:
+            if self._pending_mm.get(spool_id, 0.0) <= 0.1:
+                self._pending_mm.pop(spool_id, None)
             return
         grams = await self._book_consumption_mm(spool_id, mm)
         if grams is None:
             # Booking failed: keep the millimetres and retry on the next poll.
             return
-        self._pending_mm.pop(spool_id, None)
+        left = self._pending_mm.get(spool_id, 0.0) - mm
+        if left > 0.1:
+            self._pending_mm[spool_id] = left
+        else:
+            self._pending_mm.pop(spool_id, None)
         if grams > 0 and self._job_id is not None:
             self._job_used_g[spool_id] = self._job_used_g.get(spool_id, 0.0) + grams
             self._job_booked_mm += mm
@@ -866,6 +925,13 @@ class Driver(BaseDriver):
                     "planned": plan,
                     "planned_total_g": round(sum(p["planned_g"] for p in plan), 2),
                 }
+                for spool_id, grams in planned_usage_rows(plan, {u.spool_id for u in job.usages}):
+                    db.add(PrintJobUsage(print_job_id=job.id, spool_id=spool_id, planned_weight_g=grams))
+                for usage in job.usages:
+                    if not usage.planned_weight_g:
+                        usage.planned_weight_g = sum(
+                            p["planned_g"] for p in plan if p.get("spool_id") == usage.spool_id
+                        )
                 await db.commit()
         except Exception as exc:
             logger.warning("creality_cfs printer %s failed to save job plan: %s", self.printer_id, exc)
