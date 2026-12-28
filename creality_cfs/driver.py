@@ -200,6 +200,82 @@ def plan_check_note(check: dict[str, Any]) -> str:
     return text + (" Off-plan: " + "; ".join(odd) + "." if odd else "")
 
 
+# Moonraker print_stats.state -> the state names FilaMan's display feed understands.
+DISPLAY_STATES = {
+    "printing": "RUNNING",
+    "paused": "PAUSE",
+    "complete": "FINISH",
+    "error": "FAILED",
+    "cancelled": "IDLE",
+    "standby": "IDLE",
+}
+MIN_PROGRESS_FOR_ETA = 0.02
+
+
+def _as_int(value: Any) -> int | None:
+    number = _to_number(value)
+    return None if number is None else int(round(number))
+
+
+def active_tray_number(slot_index: str | None) -> int | None:
+    """FilaMan's ``active_tray`` (unit*4 + tray) for a CFS slot index such as "1-2".
+
+    The toolhead and the external spool have no tray number here.
+    """
+    if not slot_index or "-" not in slot_index:
+        return None
+    unit, _, tray = slot_index.partition("-")
+    if not (unit.isdigit() and tray.isdigit()) or int(unit) >= 200 or int(tray) > 3:
+        return None
+    return int(unit) * 4 + int(tray)
+
+
+def build_display_state(
+    *,
+    print_stats: dict[str, Any],
+    sdcard: dict[str, Any],
+    extruder: dict[str, Any],
+    heater_bed: dict[str, Any],
+    active_slot: str | None,
+    filament_grams: float | None,
+) -> dict[str, Any]:
+    """Live state for FilaMan's display feed (job progress, temperatures, active tray)."""
+    state = str(print_stats.get("state") or "standby").lower()
+    in_job = state in ("printing", "paused", "complete")
+    progress_raw = _to_number(sdcard.get("progress")) or 0.0
+    progress = 100 if state == "complete" else max(0, min(100, int(round(progress_raw * 100))))
+    print_duration = _to_number(print_stats.get("print_duration")) or 0.0
+    remaining = None
+    if state in ("printing", "paused") and progress_raw >= MIN_PROGRESS_FOR_ETA and print_duration > 0:
+        remaining = int(print_duration * (1 - progress_raw) / progress_raw)
+    layer = _as_int(sdcard.get("layer"))
+    total_layers = _as_int(sdcard.get("layer_count"))
+    filename = str(print_stats.get("filename") or "")
+    job: dict[str, Any] = {
+        "name": Path(filename).stem if (in_job and filename) else "",
+        "progress": progress if in_job else None,
+        "layer": layer if in_job and total_layers else None,
+        "total_layers": total_layers if in_job and total_layers else None,
+        "remaining_seconds": remaining,
+        "elapsed_seconds": _as_int(print_stats.get("total_duration")) if in_job else None,
+        "filament_grams": round(filament_grams, 2) if (in_job and filament_grams) else None,
+    }
+    state_out: dict[str, Any] = {
+        "state": DISPLAY_STATES.get(state, "IDLE"),
+        "job": job,
+        "temperatures": {
+            "nozzle": _as_int(extruder.get("temperature")),
+            "nozzle_target": _as_int(extruder.get("target")),
+            "bed": _as_int(heater_bed.get("temperature")),
+            "bed_target": _as_int(heater_bed.get("target")),
+        },
+    }
+    tray = active_tray_number(active_slot)
+    if tray is not None and state in ("printing", "paused"):
+        state_out["active_tray"] = tray
+    return state_out
+
+
 def planned_usage_rows(
     plan: list[dict[str, Any]], existing_spool_ids: set[int | None]
 ) -> list[tuple[int, float]]:
@@ -278,6 +354,8 @@ class Driver(BaseDriver):
         self._print_state: str = "standby"
         self._print_filename: str = ""
         self._last_filament_used_mm: float | None = None
+        # Cached for get_display_state(): FilaMan reads it on every display poll.
+        self._display_live: dict[str, Any] | None = None
         # Extruded mm not yet booked, per spool (kept until the booking succeeds)
         self._pending_mm: dict[int, float] = {}
         self._unattributed_mm: float = 0.0
@@ -447,7 +525,14 @@ class Driver(BaseDriver):
 
             query_objs: list[str] = []
             if self._discovered_objects:
-                for candidate in ("box", "filament_rack", "print_stats", "virtual_sdcard"):
+                for candidate in (
+                    "box",
+                    "filament_rack",
+                    "print_stats",
+                    "virtual_sdcard",
+                    "extruder",
+                    "heater_bed",
+                ):
                     if candidate in self._discovered_objects:
                         query_objs.append(candidate)
                 query_objs.extend(self._sensor_objects)
@@ -481,8 +566,30 @@ class Driver(BaseDriver):
         await self._track_consumption(
             print_stats, box, status.get("virtual_sdcard") or {}, rack
         )
+        self._update_display_state(status, print_stats, box)
         async with self._lock:
             self._emit_slots_update()
+
+    def _update_display_state(
+        self, status: dict[str, Any], print_stats: dict[str, Any], box: dict[str, Any]
+    ) -> None:
+        try:
+            self._display_live = build_display_state(
+                print_stats=print_stats,
+                sdcard=status.get("virtual_sdcard") or {},
+                extruder=status.get("extruder") or {},
+                heater_bed=status.get("heater_bed") or {},
+                active_slot=self._detect_active_slot_index(box),
+                filament_grams=sum(self._job_used_g.values()) if self._job_id is not None else None,
+            )
+        except Exception as exc:  # display data must never break polling
+            logger.debug("creality_cfs printer %s display state failed: %s", self.printer_id, exc)
+
+    async def get_display_state(self) -> dict[str, Any] | None:
+        """Cached live state for FilaMan's display feed and slot overview."""
+        if self._display_live is None:
+            return None
+        return {**self._display_live, "connected": self._connected}
 
     def _read_sensor_present(self, status: dict[str, Any]) -> bool | None:
         if not self._sensor_objects:
