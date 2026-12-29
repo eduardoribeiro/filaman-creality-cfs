@@ -76,6 +76,24 @@ def _to_number(raw: Any) -> float | None:
         return None
 
 
+# Some printers (the SparkX i7) do not put the slicer's planned grams into Moonraker's file
+# metadata, but the G-code itself ends with "; filament used [g] = 1.73, 12.05, ...". The
+# last 64 KB of the file hold it; it is requested with an HTTP Range so a multi-MB file is
+# never downloaded.
+GCODE_TAIL_BYTES = 65536
+GCODE_PLAN_ATTEMPTS = 3
+_GCODE_FILAMENT_G = re.compile(r"^;\s*filament used \[g\]\s*=\s*([0-9.,\s]+?)\s*$", re.MULTILINE)
+
+
+def parse_gcode_filament_g(text: str) -> list[float] | None:
+    """Per-filament planned grams from a G-code footer; None when absent or all zero."""
+    matches = _GCODE_FILAMENT_G.findall(text or "")
+    if not matches:
+        return None
+    grams = [_to_number(part.strip()) or 0.0 for part in matches[-1].split(",")]
+    return grams if any(g > 0 for g in grams) else None
+
+
 def _mm_to_grams(length_mm: float, diameter_mm: float, density_g_cm3: float) -> float:
     radius_mm = diameter_mm / 2.0
     volume_cm3 = math.pi * (radius_mm ** 2) * length_mm / 1000.0
@@ -390,6 +408,7 @@ class Driver(BaseDriver):
         self._job_booked_mm: float = 0.0
         self._job_recovered = False
         self._job_plan_saved = False
+        self._gcode_plan_attempts = 0
         self._job_progress_saved: tuple[float, bool] | None = None
 
     def validate_config(self) -> None:
@@ -399,9 +418,11 @@ class Driver(BaseDriver):
     def _request_headers(self) -> dict[str, str]:
         return {"X-Api-Key": self._api_key} if self._api_key else {}
 
-    def _get(self, url: str):
+    def _get(self, url: str, headers: dict[str, str] | None = None):
         # No redirects: the API key must not follow a redirect to another host.
         assert self._session is not None
+        if headers:
+            return self._session.get(url, allow_redirects=False, headers=headers)
         return self._session.get(url, allow_redirects=False)
 
     @property
@@ -673,6 +694,8 @@ class Driver(BaseDriver):
 
         if self._job_id is not None and not self._job_plan_saved:
             plan = self._resolve_plan(sdcard or {}, box)
+            if not plan:
+                plan = await self._plan_from_gcode(filename, box)
             if plan:
                 self._job_plan_saved = True
                 await self._db_save_job_plan(self._job_id, plan)
@@ -865,6 +888,7 @@ class Driver(BaseDriver):
         started_at = datetime.now(timezone.utc) - timedelta(seconds=max(0.0, duration_s))
         self._job_id = await self._db_create_job(filename, started_at)
         self._job_plan_saved = False
+        self._gcode_plan_attempts = 0
         self._job_used_g = {}
         self._job_booked_mm = 0.0
         self._job_progress_saved = None
@@ -922,7 +946,38 @@ class Driver(BaseDriver):
             self._job_id, spool_id, dict(self._job_used_g), self._job_booked_mm
         )
 
-    def _resolve_plan(self, sdcard: dict[str, Any], box: dict[str, Any]) -> list[dict[str, Any]]:
+    async def _fetch_gcode_filament_g(self, filename: str) -> list[float] | None:
+        """Planned grams read from the tail of the G-code file; None if unavailable."""
+        if not self._session or not filename:
+            return None
+        url = f"{self._moonraker_url}/server/files/gcodes/{quote(filename)}"
+        try:
+            async with self._get(url, headers={"Range": f"bytes=-{GCODE_TAIL_BYTES}"}) as resp:
+                # Only a partial answer: without Range support the whole file would follow.
+                if resp.status != 206 or (resp.content_length or 0) > GCODE_TAIL_BYTES * 2:
+                    return None
+                text = (await resp.read()).decode("utf-8", "ignore")
+        except Exception as exc:
+            logger.debug("creality_cfs printer %s: could not read the G-code footer: %s", self.printer_id, exc)
+            return None
+        return parse_gcode_filament_g(text)
+
+    async def _plan_from_gcode(self, filename: str, box: dict[str, Any]) -> list[dict[str, Any]]:
+        """Plan for printers whose Moonraker metadata lacks ``filament_used_g``.
+
+        A few attempts per job, so a printer without Range support is not asked on every poll.
+        """
+        if self._gcode_plan_attempts >= GCODE_PLAN_ATTEMPTS:
+            return []
+        grams = await self._fetch_gcode_filament_g(filename)
+        if grams is None:
+            self._gcode_plan_attempts += 1
+            return []
+        return self._resolve_plan({}, box, planned_g=grams)
+
+    def _resolve_plan(
+        self, sdcard: dict[str, Any], box: dict[str, Any], planned_g: Any = None
+    ) -> list[dict[str, Any]]:
         """Slicer-planned grams per tool, mapped to the CFS slot and spool.
 
         Display only (stored in ``job.meta``): auto-refill can switch slots mid
@@ -930,7 +985,7 @@ class Driver(BaseDriver):
         """
         meta = ((sdcard.get("cur_print_data") or {}).get("metadata")) or {}
         return plan_from_metadata(
-            meta.get("filament_used_g"),
+            planned_g if planned_g is not None else meta.get("filament_used_g"),
             box.get("map") if isinstance(box.get("map"), dict) else None,
             self._slot_spools if self._has_cfs else {},
         )

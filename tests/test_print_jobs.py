@@ -329,6 +329,126 @@ EXTERNAL_RACK = {"color_value": "0ff0000", "material_type": "000001"}
 EMPTY_RACK = {"color_value": "-1", "material_type": "-1"}
 
 
+GCODE_FOOTER = """; EXCLUDE_OBJECT_ID_BLOCK_END
+
+; filament used [mm] = 576.14, 4006.87, 1638.13, 1504.20
+; filament used [cm3] = 1.39, 9.64, 3.94, 3.62
+; filament used [g] = 1.73, 12.05, 4.93, 4.52
+; filament cost = 0.03, 0.24, 0.10, 0.09
+; total filament used [g] = 23.23
+; total layers count = 200
+"""
+
+
+class GcodePlanTests(FakeDriverMixin, unittest.TestCase):
+    """Printers whose Moonraker metadata has no ``filament_used_g`` (SparkX i7)."""
+
+    def test_parse_reads_the_footer_and_ignores_total_and_other_units(self):
+        from creality_cfs.driver import parse_gcode_filament_g
+
+        self.assertEqual(parse_gcode_filament_g(GCODE_FOOTER), [1.73, 12.05, 4.93, 4.52])
+
+    def test_parse_returns_none_without_usable_values(self):
+        from creality_cfs.driver import parse_gcode_filament_g
+
+        self.assertIsNone(parse_gcode_filament_g(""))
+        self.assertIsNone(parse_gcode_filament_g("G1 X1 Y1\n; total filament used [g] = 3\n"))
+        self.assertIsNone(parse_gcode_filament_g("; filament used [g] = 0.00, 0\n"))
+
+    def test_parse_uses_the_last_match(self):
+        from creality_cfs.driver import parse_gcode_filament_g
+
+        text = "; filament used [g] = 9, 9\n" + GCODE_FOOTER
+        self.assertEqual(parse_gcode_filament_g(text), [1.73, 12.05, 4.93, 4.52])
+
+    def test_plan_comes_from_the_gcode_when_metadata_is_empty(self):
+        d = self.make()
+        calls = []
+
+        async def fetch(filename):
+            calls.append(filename)
+            return [1.73, 12.05, 4.93, 4.52]
+
+        d._fetch_gcode_filament_g = fetch
+        self.poll(d, "printing", 0, sdcard={}, filename="dice.gcode")
+        self.poll(d, "printing", 1000, sdcard={}, filename="dice.gcode")
+        self.assertEqual(calls, ["dice.gcode"])          # saved once, not asked again
+        self.assertEqual(len(d.plans), 1)
+        plan = d.plans[0][1]
+        self.assertEqual([p["tool"] for p in plan], ["T1A", "T1B", "T1C", "T1D"])
+        self.assertEqual([p["planned_g"] for p in plan], [1.73, 12.05, 4.93, 4.52])
+
+    def test_metadata_wins_and_the_file_is_not_read(self):
+        d = self.make()
+        calls = []
+
+        async def fetch(filename):
+            calls.append(filename)
+            return [1.0]
+
+        d._fetch_gcode_filament_g = fetch
+        self.poll(d, "printing", 0, sdcard=K2_SDCARD)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(d.plans[0][1]), 8)
+
+    def test_unreadable_file_is_retried_a_few_times_then_left_alone(self):
+        from creality_cfs.driver import GCODE_PLAN_ATTEMPTS
+
+        d = self.make()
+        calls = []
+
+        async def fetch(filename):
+            calls.append(filename)
+            return None
+
+        d._fetch_gcode_filament_g = fetch
+        for i in range(GCODE_PLAN_ATTEMPTS + 4):
+            self.poll(d, "printing", i * 100, sdcard={}, filename="dice.gcode")
+        self.assertEqual(len(calls), GCODE_PLAN_ATTEMPTS)
+        self.assertEqual(d.plans, [])
+
+    def test_fetch_asks_only_for_the_tail_and_refuses_a_full_download(self):
+        from creality_cfs.driver import GCODE_TAIL_BYTES
+
+        seen = {}
+
+        class Resp:
+            def __init__(self, status, body=b"", length=None):
+                self.status, self._body = status, body
+                self.content_length = len(body) if length is None else length
+
+            async def read(self):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        def make_get(resp):
+            def get(url, headers=None):
+                seen["url"], seen["headers"] = url, headers
+                return resp
+            return get
+
+        d = self.make()
+        d._session = object()
+        d._moonraker_url = "http://printer:7125"
+        d._get = make_get(Resp(206, GCODE_FOOTER.encode()))
+        self.assertEqual(run(d._fetch_gcode_filament_g("my dice.gcode")), [1.73, 12.05, 4.93, 4.52])
+        self.assertEqual(seen["url"], "http://printer:7125/server/files/gcodes/my%20dice.gcode")
+        self.assertEqual(seen["headers"], {"Range": f"bytes=-{GCODE_TAIL_BYTES}"})
+        # A server that ignores Range answers 200 with the whole file: never read it.
+        d._get = make_get(Resp(200, b"x", length=5_000_000))
+        self.assertIsNone(run(d._fetch_gcode_filament_g("dice.gcode")))
+        # Network errors never propagate.
+        def boom(url, headers=None):
+            raise OSError("down")
+        d._get = boom
+        self.assertIsNone(run(d._fetch_gcode_filament_g("dice.gcode")))
+
+
 class AttributionTests(FakeDriverMixin, unittest.TestCase):
     def test_unknown_slot_never_falls_back_to_last_spool(self):
         d = self.make(enable_print_jobs=False)
