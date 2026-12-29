@@ -85,7 +85,7 @@ Creality Print writes OrcaSlicer-style G-code statistics, so FilaMan's Slicer Li
 The driver implements FilaMan's optional `get_display_state()` hook, so the display feed (`GET /api/v1/display`, the Display page and anything built on it) shows what the printer is doing right now, read from the last poll (no extra requests):
 - the tray that is feeding (`active_tray`, CFS unit × 4 + tray; none during a tool change, the toolhead or the external spool),
 - job name, progress, layer, elapsed time, an estimated remaining time (from the progress so far, shown after the first 2 %) and the grams booked so far,
-- nozzle and bed temperatures with their targets, and the state (`RUNNING`, `PAUSE`, `FINISH`, `FAILED`, `IDLE`).
+- nozzle and bed temperatures with their targets, and the state (`RUNNING`, `PAUSE`, `FINISH`, `FAILED`, `PREPARE`, `IDLE`). `PREPARE` (shown as "Preparing") covers the start of a print: Moonraker keeps the print at `standby` while the printer heats, levels and purges (about 12 minutes on the SparkX i7), so the plugin reports `PREPARE` when Klipper is busy running commands with a heater target set, or a G-code file is already running, instead of showing the printer as idle.
 
 FilaMan's own *Print Jobs* page does not show live data; it only lists the job and, when the print ends, its spools and grams.
 

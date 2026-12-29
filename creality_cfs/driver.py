@@ -231,6 +231,11 @@ DISPLAY_STATES = {
     "standby": "IDLE",
 }
 MIN_PROGRESS_FOR_ETA = 0.02
+# Moonraker keeps print_stats at "standby" through the whole start of a print (heating,
+# levelling, purging; about 12 minutes on the SparkX i7), but Klipper's idle_timeout is
+# "Printing" while those commands run and the heaters have a target. FilaMan shows that as
+# "Preparing" (its display state PREPARE) instead of "Idle".
+PREPARE_DISPLAY_STATE = "PREPARE"
 
 
 def _as_int(value: Any) -> int | None:
@@ -259,6 +264,7 @@ def build_display_state(
     heater_bed: dict[str, Any],
     active_slot: str | None,
     filament_grams: float | None,
+    idle_timeout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Live state for FilaMan's display feed (job progress, temperatures, active tray)."""
     state = str(print_stats.get("state") or "standby").lower()
@@ -281,8 +287,14 @@ def build_display_state(
         "elapsed_seconds": _as_int(print_stats.get("total_duration")) if in_job else None,
         "filament_grams": round(filament_grams, 2) if (in_job and filament_grams) else None,
     }
+    phase = DISPLAY_STATES.get(state, "IDLE")
+    if state in ("standby", "cancelled"):
+        busy = str((idle_timeout or {}).get("state") or "").lower() == "printing"
+        heating = (_to_number(extruder.get("target")) or 0) > 0 or (_to_number(heater_bed.get("target")) or 0) > 0
+        if (busy and heating) or sdcard.get("is_active") is True:
+            phase = PREPARE_DISPLAY_STATE
     state_out: dict[str, Any] = {
-        "state": DISPLAY_STATES.get(state, "IDLE"),
+        "state": phase,
         "job": job,
         "temperatures": {
             "nozzle": _as_int(extruder.get("temperature")),
@@ -553,6 +565,7 @@ class Driver(BaseDriver):
                     "virtual_sdcard",
                     "extruder",
                     "heater_bed",
+                    "idle_timeout",
                 ):
                     if candidate in self._discovered_objects:
                         query_objs.append(candidate)
@@ -602,6 +615,7 @@ class Driver(BaseDriver):
                 heater_bed=status.get("heater_bed") or {},
                 active_slot=self._detect_active_slot_index(box),
                 filament_grams=sum(self._job_used_g.values()) if self._job_id is not None else None,
+                idle_timeout=status.get("idle_timeout") or {},
             )
         except Exception as exc:  # display data must never break polling
             logger.debug("creality_cfs printer %s display state failed: %s", self.printer_id, exc)

@@ -803,6 +803,39 @@ class DisplayStateTests(FakeDriverMixin, unittest.TestCase):
             filament_grams=grams,
         )
 
+    def build_standby(self, idle_state, nozzle_target=140.0, bed_target=55.0, sdcard=None, state="standby"):
+        from creality_cfs.driver import build_display_state
+
+        return build_display_state(
+            print_stats={"state": state, "filename": "dice.gcode", "print_duration": 0.0, "total_duration": 0.0},
+            sdcard=sdcard or {"progress": 0.0, "layer": 0, "layer_count": 200},
+            extruder={"temperature": 173.0, "target": nozzle_target},
+            heater_bed={"temperature": 55.0, "target": bed_target},
+            active_slot=None,
+            filament_grams=None,
+            idle_timeout={"state": idle_state},
+        )
+
+    def test_start_of_a_print_is_preparing_not_idle(self):
+        # Moonraker says "standby" for ~12 minutes of heating, levelling and purging.
+        self.assertEqual(self.build_standby("Printing")["state"], "PREPARE")
+        self.assertEqual(self.build_standby("Printing", state="cancelled")["state"], "PREPARE")
+        # Heaters on only (nozzle target alone counts), with commands running.
+        self.assertEqual(self.build_standby("Printing", bed_target=0.0)["state"], "PREPARE")
+        # A G-code file that is already running but not yet reported as printing.
+        self.assertEqual(
+            self.build_standby("Ready", 0.0, 0.0, sdcard={"is_active": True})["state"], "PREPARE"
+        )
+
+    def test_idle_stays_idle_when_nothing_is_running_or_heating(self):
+        self.assertEqual(self.build_standby("Ready")["state"], "IDLE")             # heaters left on, nothing running
+        self.assertEqual(self.build_standby("Printing", 0.0, 0.0)["state"], "IDLE")   # a macro, heaters off
+        self.assertEqual(self.build_standby("Idle", 0.0, 0.0)["state"], "IDLE")
+
+    def test_real_print_states_are_not_changed_by_the_prepare_check(self):
+        for state, shown in (("printing", "RUNNING"), ("paused", "PAUSE"), ("complete", "FINISH"), ("error", "FAILED")):
+            self.assertEqual(self.build_standby("Printing", state=state)["state"], shown)
+
     def test_active_tray_number_is_unit_times_four_plus_tray(self):
         from creality_cfs.driver import active_tray_number
 
