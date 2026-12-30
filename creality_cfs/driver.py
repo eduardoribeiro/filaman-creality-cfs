@@ -392,6 +392,8 @@ class Driver(BaseDriver):
         self._pullback_run_mm = 0.0            # length pulled back since the last extrusion
         self._toolhead_filament: bool | None = None   # toolhead sensor at the last poll
         self._last_runout: dict[str, Any] | None = None
+        # print_stats says standby while the printer is physically printing (see _check_untracked_print)
+        self._untracked_print = False
         # Print jobs are built from the booked consumption, so they need tracking.
         self._enable_print_jobs = self._enable_consumption_tracking and bool(
             config.get("enable_print_jobs", True)
@@ -703,6 +705,33 @@ class Driver(BaseDriver):
                     return f"{ams_id}-{SLOT_LETTERS.index(letter)}"
         return None
 
+    def _check_untracked_print(self, state: str, sdcard: dict[str, Any]) -> None:
+        """Warn when the printer is printing but print_stats says standby.
+
+        Seen on the SparkX i7 after a print started through Moonraker's API: the layer
+        counter climbs while print_stats stays at "standby" with a counter of 0, so nothing
+        is booked until the state catches up. The long standby while the printer heats,
+        levels and purges keeps the layer at 0, which is why only layer > 0 counts.
+        Nothing is booked from here: the spool is certain but the length is not known.
+        """
+        try:
+            layer = int(sdcard.get("layer") or 0)
+        except (TypeError, ValueError):
+            layer = 0
+        untracked = state == "standby" and layer > 0
+        if untracked and not self._untracked_print:
+            logger.warning(
+                "creality_cfs printer %s: the printer is at layer %s but reports 'standby'; "
+                "filament used now is not counted until it reports printing",
+                self.printer_id,
+                layer,
+            )
+        elif self._untracked_print and not untracked:
+            logger.info(
+                "creality_cfs printer %s: print state is '%s' again", self.printer_id, state
+            )
+        self._untracked_print = untracked
+
     def _skip_outage_gap(self, filament_used_mm: float) -> None:
         """Moonraker was unreachable mid-print: continue from the current counter.
 
@@ -759,6 +788,7 @@ class Driver(BaseDriver):
             )
         if filename:
             self._print_filename = filename
+        self._check_untracked_print(new_state, sdcard or {})
 
         active = new_state in ACTIVE_PRINT_STATES
         was_active = prev_state in ACTIVE_PRINT_STATES
@@ -1650,6 +1680,7 @@ class Driver(BaseDriver):
             "moonraker_url": self._moonraker_url,
             "api_key_configured": bool(self._api_key),
             "consecutive_failures": self._consecutive_failures,
+            "untracked_print": self._untracked_print,
             "last_error": self._last_error,
             "last_error_at": self._last_error_at,
             "last_success_at": self._last_success_at,

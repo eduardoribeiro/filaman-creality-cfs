@@ -1164,6 +1164,78 @@ class OutageTests(FakeDriverMixin, unittest.TestCase):
         self.assertFalse(d._outage_in_print)
 
 
+class UntrackedPrintTests(FakeDriverMixin, unittest.TestCase):
+    """The printer prints while print_stats says standby (SparkX i7 after an API start)."""
+
+    def test_warns_once_when_layer_climbs_in_standby(self):
+        d = self.make()
+        with self.assertLogs("creality_cfs.driver", level="WARNING") as logs:
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": 3})
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": 4})
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": 5})
+        warned = [m for m in logs.output if "reports 'standby'" in m]
+        self.assertEqual(len(warned), 1)
+        self.assertIn("layer 3", warned[0])
+        self.assertTrue(d.health()["untracked_print"])
+
+    def test_heating_and_levelling_at_layer_zero_is_not_flagged(self):
+        d = self.make()
+        with self.assertNoLogs_compat("creality_cfs.driver"):
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": 0, "is_active": True})
+            self.poll(d, "standby", 0, "None", sdcard={})
+            self.poll(d, "standby", 0, "None")
+        self.assertFalse(d.health()["untracked_print"])
+
+    def test_normal_print_is_not_flagged_and_nothing_is_booked_by_the_warning(self):
+        d = self.make()
+        with self.assertNoLogs_compat("creality_cfs.driver"):
+            self.poll(d, "printing", 0, "1A", sdcard={"layer": 1})
+            self.poll(d, "printing", 500, "1A", sdcard={"layer": 5})
+            self.poll(d, "complete", 500, "1A", sdcard={"layer": 5})
+        d2 = self.make()
+        self.poll(d2, "standby", 0, "1C", sdcard={"layer": 6})
+        self.assertEqual(d2.deductions, [])
+
+    def test_clears_and_warns_again_for_a_new_episode(self):
+        d = self.make()
+        self.poll(d, "standby", 0, "1C", sdcard={"layer": 3})
+        self.assertTrue(d.health()["untracked_print"])
+        self.poll(d, "standby", 0, "None", sdcard={"layer": 0})
+        self.assertFalse(d.health()["untracked_print"])
+        with self.assertLogs("creality_cfs.driver", level="WARNING") as logs:
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": 2})
+        self.assertEqual(len([m for m in logs.output if "reports 'standby'" in m]), 1)
+
+    def test_odd_layer_values_do_not_break_polling(self):
+        d = self.make()
+        for layer in (None, "", "x", -1, 2.7):
+            self.poll(d, "standby", 0, "1C", sdcard={"layer": layer})
+
+    def assertNoLogs_compat(self, name):
+        """assertNoLogs needs Python 3.10; this runs on 3.9 too."""
+        import contextlib
+        import logging
+
+        @contextlib.contextmanager
+        def cm():
+            records = []
+
+            class H(logging.Handler):
+                def emit(self, record):
+                    records.append(record)
+
+            handler = H(level=logging.WARNING)
+            log = logging.getLogger(name)
+            log.addHandler(handler)
+            try:
+                yield
+            finally:
+                log.removeHandler(handler)
+            self.assertEqual([r.getMessage() for r in records], [])
+
+        return cm()
+
+
 class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
     def cfs_box(self, connected=True):
         unit = {"state": "connect" if connected else "disconnect", "filament": "A"}
