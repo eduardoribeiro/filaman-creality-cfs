@@ -50,6 +50,12 @@ MIN_BOOK_DELTA_MM = 5.0
 # the spool. It must cover the largest pull-back; the margin only delays booking by a
 # fraction of a gram (everything is booked at the tray change or the end of the print).
 RETRACT_RESERVE_MM = 120.0
+# The reserve grows by itself on printers that pull back more than expected: after a
+# pull-back it becomes at least RETRACT_RESERVE_MARGIN times the longest one seen, up to
+# RETRACT_RESERVE_MAX_MM (a runaway guard). RETRACT_RESERVE_MM, or the "retract_reserve_mm"
+# setting, is the floor and never goes down.
+RETRACT_RESERVE_MARGIN = 1.5
+RETRACT_RESERVE_MAX_MM = 400.0
 # A failing poll is retried after poll_interval * 2**failures, capped here.
 BACKOFF_MAX_S = 30
 MAX_ERROR_LEN = 200
@@ -373,6 +379,14 @@ class Driver(BaseDriver):
         self._default_density = float(config.get("default_density_g_cm3") or 1.24)
         self._default_diameter = float(config.get("default_diameter_mm") or 1.75)
         self._enable_consumption_tracking = bool(config.get("enable_consumption_tracking", True))
+        try:
+            floor = float(config.get("retract_reserve_mm") or RETRACT_RESERVE_MM)
+        except (TypeError, ValueError):
+            floor = RETRACT_RESERVE_MM
+        # Held back on the feeding CFS tray; raised at runtime by _learn_pullback.
+        self._reserve_floor_mm = min(RETRACT_RESERVE_MAX_MM, max(20.0, floor))
+        self._reserve_mm = self._reserve_floor_mm
+        self._pullback_run_mm = 0.0            # length pulled back since the last extrusion
         # Print jobs are built from the booked consumption, so they need tracking.
         self._enable_print_jobs = self._enable_consumption_tracking and bool(
             config.get("enable_print_jobs", True)
@@ -722,6 +736,7 @@ class Driver(BaseDriver):
             self._unattributed_mm = 0.0
             self._gap_mm = 0.0
             self._last_target = None
+            self._pullback_run_mm = 0.0
         slot, target_spool_id = self._resolve_booking_target(box, rack or {}, active)
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
@@ -736,15 +751,19 @@ class Driver(BaseDriver):
         elif filament_used_mm < self._last_filament_used_mm:
             if was_active and active:
                 # Filament pulled back before a tool change: never consumed.
+                pulled_mm = self._last_filament_used_mm - filament_used_mm
                 self._credit_back(
                     target_spool_id if target_spool_id is not None else self._last_target,
-                    self._last_filament_used_mm - filament_used_mm,
+                    pulled_mm,
                 )
+                self._learn_pullback(pulled_mm)
             # Otherwise Klipper reset the counter for a new print.
             self._last_filament_used_mm = filament_used_mm
         else:
             delta_mm = filament_used_mm - self._last_filament_used_mm
             self._last_filament_used_mm = filament_used_mm
+            if delta_mm > 1.0:
+                self._pullback_run_mm = 0.0      # extruding again: the pull-back is over
 
         job_ended = was_active and not active
 
@@ -779,7 +798,7 @@ class Driver(BaseDriver):
                     continue
                 # A CFS tray that is feeding: hold back the last stretch, which the
                 # printer may pull back before the next tool change.
-                reserve = RETRACT_RESERVE_MM if self._print_used_cfs else 0.0
+                reserve = self._reserve_mm if self._print_used_cfs else 0.0
                 if mm - reserve >= MIN_BOOK_DELTA_MM:
                     await self._flush_pending(spool_id, keep_mm=reserve)
             if job_ended:
@@ -822,6 +841,23 @@ class Driver(BaseDriver):
 
     def _add_pending(self, spool_id: int, mm: float) -> None:
         self._pending_mm[spool_id] = self._pending_mm.get(spool_id, 0.0) + mm
+
+    def _learn_pullback(self, mm: float) -> None:
+        """Keep the reserve above the longest pull-back this printer has shown."""
+        if mm <= 0:
+            return
+        self._pullback_run_mm += mm
+        wanted = min(RETRACT_RESERVE_MAX_MM, self._pullback_run_mm * RETRACT_RESERVE_MARGIN)
+        if wanted > self._reserve_mm + 0.5:
+            logger.info(
+                "creality_cfs printer %s: pull-back of %.1f mm seen, holding back %.1f mm "
+                "per tray from now on (was %.1f mm)",
+                self.printer_id,
+                self._pullback_run_mm,
+                wanted,
+                self._reserve_mm,
+            )
+            self._reserve_mm = wanted
 
     def _credit_back(self, spool_id: int | None, mm: float) -> None:
         """Take filament the printer pulled back off the spool's unbooked length."""
@@ -1477,6 +1513,7 @@ class Driver(BaseDriver):
             "print_filename": self._print_filename,
             "consumption_tracking": self._enable_consumption_tracking,
             "print_jobs": self._enable_print_jobs,
+            "retract_reserve_mm": round(self._reserve_mm, 1),
             "print_job_id": self._job_id,
             "filament_used_mm": round(self._last_filament_used_mm or 0.0, 1),
             "active_spool_id": self._active_spool_id,
