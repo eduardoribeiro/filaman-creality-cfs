@@ -709,6 +709,15 @@ class Driver(BaseDriver):
 
         prev_state = self._print_state
         self._print_state = new_state
+        if new_state != prev_state and (new_state in ACTIVE_PRINT_STATES or prev_state in ACTIVE_PRINT_STATES):
+            # Starts, pauses, resumes and ends, so a log shows what the printer was doing.
+            logger.info(
+                "creality_cfs printer %s: print %s -> %s (%.1f mm used so far)",
+                self.printer_id,
+                prev_state,
+                new_state,
+                filament_used_mm,
+            )
         if filename:
             self._print_filename = filename
 
@@ -1360,6 +1369,14 @@ class Driver(BaseDriver):
         ams_units: list[dict[str, Any]] = []
 
         if connected_boxes:
+            if not self._has_cfs:
+                logger.info(
+                    "creality_cfs printer %s: CFS %s (%d unit%s)",
+                    self.printer_id,
+                    "connected again" if self._cfs_seen else "detected",
+                    len(connected_boxes),
+                    "" if len(connected_boxes) == 1 else "s",
+                )
             self._has_cfs = True
             self._cfs_seen = True
             ext_idx = "255-0"
@@ -1416,6 +1433,13 @@ class Driver(BaseDriver):
                         }
                     )
         else:
+            if self._has_cfs:
+                printing = self._print_state in ACTIVE_PRINT_STATES
+                (logger.warning if printing else logger.info)(
+                    "creality_cfs printer %s: CFS no longer reported%s",
+                    self.printer_id,
+                    "; nothing is booked until it is back" if printing else "",
+                )
             self._has_cfs = False
             th_idx = "0-0"
             meta = self._slot_meta.get(th_idx, {})

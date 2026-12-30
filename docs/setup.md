@@ -22,6 +22,9 @@
 ## Connection problems
 If Moonraker cannot be reached (printer off, network down, wrong key) the driver retries with a growing delay (the poll interval doubled per failure, at most 30 s) and goes back to the normal interval after the first successful poll. Only the first failure and a change of cause are logged as warnings; repeats stay at debug level. `health()` shows `connected`, `consecutive_failures`, `last_error`, `last_error_at` and `last_success_at`; `last_error` stays after recovery so you can see what went wrong. An HTTP 401/403 is reported as a rejected API key. Extrusion during an outage is not lost: it is booked on the next successful poll, to the slot active at that moment.
 
+## What the log shows
+Besides warnings, the driver logs at INFO the moments that explain a print afterwards: every print state change (`printing -> paused`, `paused -> printing`, `printing -> complete`, ...) with the length used so far, and the CFS being detected, no longer reported or connected again. A CFS that disappears during a print is a warning ("nothing is booked until it is back"); while idle it is info. Nothing is logged for a poll where nothing changed.
+
 ## Slot indexing
 `<box>-<tray>`: `0-0..3-3` are CFS T1–T4 trays A–D; `255-0` is the external spool; `0-0` alone for a single toolhead.
 
