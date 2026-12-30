@@ -1070,6 +1070,100 @@ class EmptySpoolTests(unittest.TestCase):
         self.assertEqual(self.run_with(None), [])
 
 
+class OutageTests(FakeDriverMixin, unittest.TestCase):
+    """Moonraker unreachable mid-print while the plugin keeps running."""
+
+    def outage(self, d, polls=2):
+        d._session = FakeSession(fail=RuntimeError("connection lost"))
+        for _ in range(polls):
+            run(d._poll_once())
+
+    def test_cfs_gap_is_not_booked_and_a_warning_says_so(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        self.outage(d)
+        with self.assertLogs("creality_cfs.driver", level="WARNING") as logs:
+            # 2000 mm later the print is on another tray: who fed the gap is unknown.
+            self.poll(d, "printing", 3000, "1B")
+        self.assertTrue(any("Moonraker was unreachable" in m and "2000.0 mm" in m for m in logs.output))
+        # Everything seen before the outage is on spool 11 (its held-back reserve is released
+        # when the tray changes); nothing at all went to spool 12 for the gap.
+        self.assertEqual({s for s, _ in d.deductions}, {11})
+        self.assertAlmostEqual(sum(g for _, g in d.deductions) / 0.003, 1000, delta=1)
+        self.poll(d, "printing", 4000, "1B")          # watching again: only this stretch counts
+        self.assertEqual(d.deductions[-1][0], 12)
+        self.assertAlmostEqual(d.deductions[-1][1], (1000 - reserve()) * 0.003, places=2)
+        self.poll(d, "complete", 4000, "1B")
+        total_mm = sum(g for _, g in d.deductions) / 0.003
+        self.assertAlmostEqual(total_mm, 1000 + 1000, delta=1)   # 0-1000 and 3000-4000, not 1000-3000
+
+    def test_gap_is_skipped_even_when_the_tray_did_not_change(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        before = list(d.deductions)
+        self.outage(d)
+        self.poll(d, "printing", 3000, "1A")
+        self.assertEqual(d.deductions, before)        # not certain, so never guessed
+
+    def test_next_outage_in_the_same_print_is_skipped_too(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        self.outage(d)
+        self.poll(d, "printing", 2000, "1B")
+        self.poll(d, "printing", 2500, "1B")
+        booked = list(d.deductions)
+        self.outage(d, polls=1)
+        self.poll(d, "printing", 5000, "1B")
+        self.assertEqual(d.deductions, booked)
+
+    def test_print_that_ends_during_the_outage_does_not_book_the_gap(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        self.outage(d)
+        self.poll(d, "complete", 3000, "1A", box_extra={"T1": {"state": "connect", "filament": "1A"}})
+        # The job closes with what was seen; the gap belongs to nobody.
+        self.assertEqual(d.jobs[1]["status"], "completed")
+        self.assertAlmostEqual(sum(g for _, g in d.deductions) / 0.003, 1000, delta=1)
+
+    def test_toolhead_printer_still_books_the_gap(self):
+        d = self.make()
+        d._has_cfs = False
+        d._slot_spools = {"0-0": 11}
+        self.poll(d, "printing", 0)
+        self.poll(d, "printing", 500)
+        self.outage(d)
+        self.poll(d, "printing", 800)                 # one spool is certain: 500 -> 800 mm is booked
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), 800 * 0.003, places=3)
+
+    def test_outage_while_idle_changes_nothing(self):
+        d = self.make()
+        self.poll(d, "standby", 0)
+        self.outage(d)
+        self.assertFalse(d._outage_in_print)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 600, "1A")
+        self.assertTrue(d.deductions)                 # booked as usual
+
+    def test_failure_that_is_not_a_moonraker_error_is_not_an_outage(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 600, "1A")
+        d._record_failure(RuntimeError("db exploded"))   # e.g. the poll loop's catch-all
+        self.assertFalse(d._outage_in_print)
+
+    def test_flag_clears_after_recovery(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.outage(d)
+        self.assertTrue(d._outage_in_print)
+        self.poll(d, "printing", 500, "1A")
+        self.assertFalse(d._outage_in_print)
+
+
 class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
     def cfs_box(self, connected=True):
         unit = {"state": "connect" if connected else "disconnect", "filament": "A"}

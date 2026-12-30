@@ -427,6 +427,9 @@ class Driver(BaseDriver):
         self._print_state: str = "standby"
         self._print_filename: str = ""
         self._last_filament_used_mm: float | None = None
+        # Moonraker was unreachable while a print was active: what was extruded meanwhile
+        # (and any tray change in between) was never seen.
+        self._outage_in_print = False
         # Cached for get_display_state(): FilaMan reads it on every display poll.
         self._display_live: dict[str, Any] | None = None
         # Extruded mm not yet booked, per spool (kept until the booking succeeds)
@@ -626,6 +629,8 @@ class Driver(BaseDriver):
                 async with self._get(f"{self._moonraker_url}/printer/info") as resp:
                     resp.raise_for_status()
         except Exception as exc:
+            if self._print_state in ACTIVE_PRINT_STATES:
+                self._outage_in_print = True
             self._record_failure(exc)
             return
 
@@ -698,6 +703,34 @@ class Driver(BaseDriver):
                     return f"{ams_id}-{SLOT_LETTERS.index(letter)}"
         return None
 
+    def _skip_outage_gap(self, filament_used_mm: float) -> None:
+        """Moonraker was unreachable mid-print: continue from the current counter.
+
+        With a CFS the tray may have changed while nothing was watching, so the spool that
+        fed the gap is not certain and the gap is never booked. A single toolhead has one
+        spool, so its gap is booked as usual.
+        """
+        if not (self._has_cfs or self._cfs_seen):
+            return
+        gap_mm = filament_used_mm - (self._last_filament_used_mm or 0.0)
+        self._last_filament_used_mm = filament_used_mm
+        self._pullback_run_mm = 0.0
+        self._gap_mm = 0.0           # a tool change that was under way is not followed up
+        self._last_target = None
+        if gap_mm > 0:
+            logger.warning(
+                "creality_cfs printer %s: %.1f mm extruded while Moonraker was unreachable "
+                "were not booked (the active spool is not certain)",
+                self.printer_id,
+                gap_mm,
+            )
+        else:
+            logger.info(
+                "creality_cfs printer %s: Moonraker is reachable again; continuing from %.1f mm",
+                self.printer_id,
+                filament_used_mm,
+            )
+
     async def _track_consumption(
         self,
         print_stats: dict[str, Any],
@@ -745,6 +778,13 @@ class Driver(BaseDriver):
             if plan:
                 self._job_plan_saved = True
                 await self._db_save_job_plan(self._job_id, plan)
+
+        if self._outage_in_print:
+            self._outage_in_print = False
+            # Also when the print ended meanwhile: the tray reading then says nothing about
+            # which spool fed the gap.
+            if was_active and self._last_filament_used_mm is not None:
+                self._skip_outage_gap(filament_used_mm)
 
         if active and not was_active:
             self._print_used_cfs = False
