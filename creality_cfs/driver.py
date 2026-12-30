@@ -42,11 +42,14 @@ TOOLHEAD_SLOT = "toolhead"
 TOOLHEAD_STORED_INDEX = "0-0"
 ACTIVE_PRINT_STATES = frozenset({"printing", "paused"})
 MIN_BOOK_DELTA_MM = 5.0
-# Before a tool change the printer pulls 30-40 mm of filament back into the CFS and
-# Klipper's ``filament_used`` drops by that much. The pulled-back length was never
-# consumed, so the active tray keeps this much unbooked until the next tray takes over,
-# and the pull-back is taken off it instead of being charged to the spool.
-RETRACT_RESERVE_MM = 60.0
+# Before a tool change the printer pulls filament back into the CFS and Klipper's
+# ``filament_used`` drops by that much, in several steps while the tray still reports as
+# active: about 36 mm on the K2, up to about 85 mm on the SparkX i7 (CFS Lite). The
+# pulled-back length was never consumed, so the active tray keeps this much unbooked until
+# the next tray takes over, and the pull-back is taken off it instead of being charged to
+# the spool. It must cover the largest pull-back; the margin only delays booking by a
+# fraction of a gram (everything is booked at the tray change or the end of the print).
+RETRACT_RESERVE_MM = 120.0
 # A failing poll is retried after poll_interval * 2**failures, capped here.
 BACKOFF_MAX_S = 30
 MAX_ERROR_LEN = 200
@@ -817,7 +820,7 @@ class Driver(BaseDriver):
         else:
             self._pending_mm.pop(spool_id, None)
         if mm - taken > 1.0:
-            logger.info(
+            logger.warning(
                 "creality_cfs printer %s: %.1f mm pulled back from spool %s was already booked",
                 self.printer_id,
                 mm - taken,

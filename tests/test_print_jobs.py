@@ -50,6 +50,12 @@ def tearDownModule():
     sys.modules.pop("creality_cfs.driver", None)
 
 
+def reserve():
+    """Length the driver holds back on the feeding tray (read live, so tests follow it)."""
+    from creality_cfs.driver import RETRACT_RESERVE_MM
+    return RETRACT_RESERVE_MM
+
+
 def run(coro):
     loop = asyncio.new_event_loop()
     try:
@@ -197,10 +203,10 @@ class PrintJobTests(FakeDriverMixin, unittest.TestCase):
         # On a CFS the tray may have changed meanwhile: the downtime is not booked to anyone.
         self.assertAlmostEqual(sum(g for _, g in d2.deductions), booked_before, places=3)
         self.poll(d2, "printing", 4000, "1B")        # watching again: booked to the live tray
-        self.assertAlmostEqual(d2.deductions[-1][1], 2.82, places=2)   # 60 mm held back
+        self.assertAlmostEqual(d2.deductions[-1][1], (1000 - reserve()) * 0.003, places=2)   # reserve held back
         self.assertEqual(d2.deductions[-1][0], 12)
         self.poll(d2, "complete", 4000, "1B")
-        self.assertAlmostEqual(d2.deductions[-1][1], 0.18, places=2)   # released at the end
+        self.assertAlmostEqual(d2.deductions[-1][1], reserve() * 0.003, places=2)   # released at the end
         self.assertEqual(d2.jobs[1]["status"], "completed")
 
     def test_restart_does_not_rebook_length_that_was_deliberately_skipped(self):
@@ -306,7 +312,7 @@ class PlanTests(FakeDriverMixin, unittest.TestCase):
         self.assertEqual(len(d.plans[0][1]), 8)
         # Deductions come only from live extrusion, never from the plan (the last 60 mm
         # of the feeding tray are held back until the tray changes or the print ends).
-        self.assertAlmostEqual(sum(g for _, g in d.deductions), 5.82, places=2)
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), (2000 - reserve()) * 0.003, places=2)
 
     def test_resumed_job_with_plan_does_not_resave(self):
         d = self.make()
@@ -449,6 +455,56 @@ class GcodePlanTests(FakeDriverMixin, unittest.TestCase):
         self.assertIsNone(run(d._fetch_gcode_filament_g("dice.gcode")))
 
 
+class LongPullBackTests(FakeDriverMixin, unittest.TestCase):
+    """SparkX i7 (CFS Lite): before every tool change the printer pulls about 82 mm back in
+    steps while the tray still reports as active (recorded on a real print, layer 30)."""
+
+    I7_PULL_BACK = [-5, -5, -5, -5, -5, -3, -2, -0.5, -1, -19.99, -5, -25.78]
+
+    def per_spool(self, d):
+        totals = {}
+        for spool, mm in d.booked_mm:
+            totals[spool] = totals.get(spool, 0.0) + mm
+        return totals
+
+    def test_whole_pull_back_is_credited_so_nothing_is_overbooked(self):
+        d = self.make(enable_print_jobs=False)
+        counter = 0.0
+        self.poll(d, "printing", counter, "1A")
+        for _ in range(4):                               # 1A extrudes, then the pull-back starts
+            counter += 250.0
+            self.poll(d, "printing", counter, "1A")
+        for step in self.I7_PULL_BACK:
+            counter += step
+            self.poll(d, "printing", counter, "1A")      # tray still reported as 1A
+        self.assertAlmostEqual(-sum(self.I7_PULL_BACK), 82.27, places=2)
+        for step in (5, 9, 6, 9, 6, 15):                 # tray gap: purge and load
+            counter += step
+            self.poll(d, "printing", counter, "None")
+        counter += 28.0                                  # the new tray reports; its first load
+        self.poll(d, "printing", counter, "1B")
+        for _ in range(3):
+            counter += 250.0
+            self.poll(d, "printing", counter, "1B")
+        self.poll(d, "complete", counter, "1B")
+        # Every millimetre that stayed in the extruder was booked exactly once, and what
+        # the printer pulled back was never booked to the outgoing spool.
+        self.assertAlmostEqual(sum(mm for _, mm in d.booked_mm), counter, places=1)
+        self.assertGreater(self.per_spool(d)[12], 0.0)
+
+    def test_pull_back_longer_than_the_reserve_is_reported(self):
+        import logging
+
+        from creality_cfs import driver as drv
+
+        d = self.make(enable_print_jobs=False)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        with self.assertLogs(drv.logger, level=logging.WARNING) as cm:
+            self.poll(d, "printing", 1000 - reserve() - 40, "1A")
+        self.assertIn("already booked", cm.output[0])
+
+
 class AttributionTests(FakeDriverMixin, unittest.TestCase):
     def test_unknown_slot_never_falls_back_to_last_spool(self):
         d = self.make(enable_print_jobs=False)
@@ -501,13 +557,13 @@ class AttributionTests(FakeDriverMixin, unittest.TestCase):
         d = self.make(enable_print_jobs=False)
         self.poll(d, "printing", 0, "1A")
         d.fail_booking = 2
-        self.poll(d, "printing", 100, "1A")             # fails
         self.poll(d, "printing", 200, "1A")             # fails
+        self.poll(d, "printing", 250, "1A")             # fails
         self.assertEqual(d.booked_mm, [])
-        self.poll(d, "printing", 250, "1A")             # succeeds with everything extruded so far
-        self.assertEqual(d.booked_mm, [(11, 190.0)])    # 60 mm are held back
-        self.poll(d, "complete", 250, "1A")
-        self.assertEqual(sum(mm for _, mm in d.booked_mm), 250.0)
+        self.poll(d, "printing", 300, "1A")             # succeeds with everything extruded so far
+        self.assertEqual(d.booked_mm, [(11, 300.0 - reserve())])   # the reserve is held back
+        self.poll(d, "complete", 300, "1A")
+        self.assertEqual(sum(mm for _, mm in d.booked_mm), 300.0)
 
     def test_failed_final_booking_is_retried_after_print_ends(self):
         d = self.make(enable_print_jobs=False)
@@ -729,7 +785,7 @@ class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
         d._rebuild_slots(self.cfs_box(), {}, None)    # the CFS is reported, as on a real poll
         self.poll(d, "printing", 0, "1A")
         self.poll(d, "printing", 1000, "1A")
-        booked_g = sum(g for _, g in d.deductions)    # 940 mm; 60 mm are held for tray 1A
+        booked_g = sum(g for _, g in d.deductions)    # the reserve is held for tray 1A
         # The box drops out of Moonraker's status: not a single-toolhead printer.
         d._rebuild_slots({}, {}, None)
         self.assertFalse(d._has_cfs)
@@ -737,7 +793,7 @@ class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
         self.poll(d, "printing", 2000, "1A")
         # Only what tray 1A really fed before the glitch is released; the 1000 mm
         # extruded while the CFS is not reported are not booked to "0-0"'s spool.
-        self.assertAlmostEqual(sum(g for _, g in d.deductions), booked_g + 0.18, places=3)
+        self.assertAlmostEqual(sum(g for _, g in d.deductions), booked_g + reserve() * 0.003, places=3)
         booked = list(d.deductions)
         # CFS is back: tracking continues on the live tray.
         d._rebuild_slots(self.cfs_box(), {}, None)
@@ -1036,10 +1092,10 @@ class RetractAndFirstLoadTests(FakeDriverMixin, unittest.TestCase):
     def test_pull_back_larger_than_the_held_length_is_only_logged(self):
         d = self.make(enable_print_jobs=False)
         self.poll(d, "printing", 0, "1A")
-        self.poll(d, "printing", 1000, "1A")             # 940 booked, 60 held
-        self.poll(d, "printing", 900, "1A")              # 100 mm back: more than is held
-        self.poll(d, "complete", 900, "1A")
-        self.assertAlmostEqual(self.per_spool(d)[11], 940.0, places=1)
+        self.poll(d, "printing", 1000, "1A")             # the reserve is held, the rest booked
+        self.poll(d, "printing", 1000 - reserve() - 30, "1A")   # more back than is held
+        self.poll(d, "complete", 1000 - reserve() - 30, "1A")
+        self.assertAlmostEqual(self.per_spool(d)[11], 1000.0 - reserve(), places=1)
 
     def test_new_print_resets_the_counter_without_crediting(self):
         d = self.make(enable_print_jobs=False)
