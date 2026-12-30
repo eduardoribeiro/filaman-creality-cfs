@@ -46,6 +46,12 @@
         "minimum": 20,
         "maximum": 400
       },
+      "runout_empties_spool": {
+        "type": "boolean",
+        "title": "Empty a spool when its filament runs out",
+        "description": "When the print pauses because the toolhead sensor lost the filament, set the feeding spool's remaining weight to zero (FilaMan then marks it empty). Off by default: a run-out is always logged and noted on the Print Job, but the spool is only corrected when this is on. Not yet confirmed on real hardware.",
+        "default": false
+      },
       "enable_ws_writeback": {
         "type": "boolean",
         "title": "[Experimental] Sync Assigned Spools to CFS Touchscreen (Port 9999)",

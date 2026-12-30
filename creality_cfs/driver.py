@@ -379,6 +379,9 @@ class Driver(BaseDriver):
         self._default_density = float(config.get("default_density_g_cm3") or 1.24)
         self._default_diameter = float(config.get("default_diameter_mm") or 1.75)
         self._enable_consumption_tracking = bool(config.get("enable_consumption_tracking", True))
+        # Off by default: a run-out is always logged and noted on the job, but the spool's
+        # weight is only corrected when this is on.
+        self._runout_empties_spool = bool(config.get("runout_empties_spool", False))
         try:
             floor = float(config.get("retract_reserve_mm") or RETRACT_RESERVE_MM)
         except (TypeError, ValueError):
@@ -387,6 +390,8 @@ class Driver(BaseDriver):
         self._reserve_floor_mm = min(RETRACT_RESERVE_MAX_MM, max(20.0, floor))
         self._reserve_mm = self._reserve_floor_mm
         self._pullback_run_mm = 0.0            # length pulled back since the last extrusion
+        self._toolhead_filament: bool | None = None   # toolhead sensor at the last poll
+        self._last_runout: dict[str, Any] | None = None
         # Print jobs are built from the booked consumption, so they need tracking.
         self._enable_print_jobs = self._enable_consumption_tracking and bool(
             config.get("enable_print_jobs", True)
@@ -628,6 +633,7 @@ class Driver(BaseDriver):
         rack = status.get("filament_rack") or {}
         print_stats = status.get("print_stats") or {}
         sensor_detected = self._read_sensor_present(status)
+        self._toolhead_filament = sensor_detected
 
         self._record_success()
         async with self._lock:
@@ -749,6 +755,14 @@ class Driver(BaseDriver):
         slot, target_spool_id = self._resolve_booking_target(box, rack or {}, active)
         if target_spool_id is not None:
             self._active_spool_id = target_spool_id
+        if prev_state == "printing" and new_state == "paused" and self._toolhead_filament is False:
+            # The firmware pauses the print when the toolhead sensor loses the filament.
+            await self._on_runout(
+                slot,
+                target_spool_id if target_spool_id is not None else self._last_target,
+                filament_used_mm,
+                certain=target_spool_id is not None,
+            )
         # No tray feeding while a CFS print is under way: a tool change in progress.
         # Includes the moment before the first tray reports as active: its own ~14 mm
         # load arrives then and belongs to that tray, like every later tool change.
@@ -850,6 +864,74 @@ class Driver(BaseDriver):
 
     def _add_pending(self, spool_id: int, mm: float) -> None:
         self._pending_mm[spool_id] = self._pending_mm.get(spool_id, 0.0) + mm
+
+    async def _on_runout(
+        self, slot: str | None, spool_id: int | None, used_mm: float, certain: bool = False
+    ) -> None:
+        """The print paused and the toolhead sensor reports no filament: the feeding spool is empty.
+
+        Always logged and noted on the job. The spool's weight is only corrected when
+        ``runout_empties_spool`` is on and a tray is positively feeding: a pause inside a
+        tool change also reads "no filament" (it is retracted), and that spool is fine.
+        """
+        self._last_runout = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "slot": slot,
+            "spool_id": spool_id,
+            "certain": certain,
+            "filament_used_mm": round(used_mm, 1),
+        }
+        logger.warning(
+            "creality_cfs printer %s: filament ran out (print paused, toolhead sensor reports no "
+            "filament) on %s, spool %s; FilaMan's remaining weight for it is probably too high%s",
+            self.printer_id,
+            slot or "an unknown slot",
+            spool_id if spool_id is not None else "unknown",
+            "" if self._runout_empties_spool or spool_id is None else " (turn on runout_empties_spool to correct it)",
+        )
+        if self._job_id is not None:
+            await self._db_note_runout(self._job_id, self._last_runout)
+        if self._runout_empties_spool and spool_id is not None and certain:
+            await self._db_empty_spool(spool_id)
+
+    async def _db_note_runout(self, job_id: int, runout: dict[str, Any]) -> None:
+        try:
+            async with async_session_maker() as db:
+                job = await get_job(db, job_id)
+                if job is None or job.status != "pending":
+                    return
+                meta = job.meta or {}
+                job.meta = {**meta, "runouts": [*(meta.get("runouts") or []), runout]}
+                await db.commit()
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s failed to note the run-out: %s", self.printer_id, exc)
+
+    async def _db_empty_spool(self, spool_id: int) -> None:
+        """Take the spool's remaining weight to zero (FilaMan then marks it empty)."""
+        try:
+            async with async_session_maker() as db:
+                service = SpoolService(db)
+                spool = await service.get_spool(spool_id)
+                if spool is None or not spool.remaining_weight_g or spool.remaining_weight_g <= 0:
+                    return
+                left = float(spool.remaining_weight_g)
+                await service.record_adjustment(
+                    spool,
+                    "relative",
+                    datetime.now(timezone.utc),
+                    delta_weight_g=-left,
+                    source="creality_cfs",
+                    note=f"Filament ran out during {self._print_filename or 'a print'}; "
+                    f"{left:.1f} g were still on record",
+                )
+                logger.warning(
+                    "creality_cfs printer %s: spool %s set to empty (%.1f g were still on record)",
+                    self.printer_id,
+                    spool_id,
+                    left,
+                )
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s failed to empty spool %s: %s", self.printer_id, spool_id, exc)
 
     def _learn_pullback(self, mm: float) -> None:
         """Keep the reserve above the longest pull-back this printer has shown."""
@@ -1538,6 +1620,7 @@ class Driver(BaseDriver):
             "consumption_tracking": self._enable_consumption_tracking,
             "print_jobs": self._enable_print_jobs,
             "retract_reserve_mm": round(self._reserve_mm, 1),
+            "last_runout": self._last_runout,
             "print_job_id": self._job_id,
             "filament_used_mm": round(self._last_filament_used_mm or 0.0, 1),
             "active_spool_id": self._active_spool_id,

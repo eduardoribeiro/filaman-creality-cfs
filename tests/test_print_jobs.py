@@ -948,6 +948,128 @@ class EventLogTests(FakeDriverMixin, unittest.TestCase):
         self.assertIn("nothing is booked until it is back", lines[0][1])
 
 
+class RunoutTests(FakeDriverMixin, unittest.TestCase):
+    """The firmware pauses the print when the toolhead sensor loses the filament."""
+
+    def make(self, **cfg):
+        d = super().make(**cfg)
+        d.noted, d.emptied = [], []
+
+        async def note(job_id, runout):
+            d.noted.append(runout)
+
+        async def empty(spool_id):
+            d.emptied.append(spool_id)
+
+        d._db_note_runout, d._db_empty_spool = note, empty
+        return d
+
+    def runout(self, d, slot="1A", sensor=False):
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 1000, "1A")
+        d._toolhead_filament = sensor
+        self.poll(d, "paused", 1000, slot)
+
+    def test_pause_with_no_filament_is_logged_and_noted_but_leaves_the_spool_alone(self):
+        d = self.make()
+        with self.assertLogs("creality_cfs.driver", level="WARNING") as cm:
+            self.runout(d)
+        self.assertTrue(any("filament ran out" in m for m in cm.output))
+        self.assertEqual(d._last_runout["spool_id"], 11)
+        self.assertTrue(d._last_runout["certain"])
+        self.assertEqual(len(d.noted), 1)
+        self.assertEqual(d.emptied, [])                       # off by default
+        self.assertEqual(d.health()["last_runout"]["spool_id"], 11)
+
+    def test_opt_in_takes_the_feeding_spool_to_empty(self):
+        d = self.make(runout_empties_spool=True)
+        self.runout(d)
+        self.assertEqual(d.emptied, [11])
+
+    def test_pause_with_filament_present_is_not_a_runout(self):
+        d = self.make(runout_empties_spool=True)
+        self.runout(d, sensor=True)
+        self.assertIsNone(d._last_runout)
+        self.assertEqual((d.noted, d.emptied), ([], []))
+
+    def test_unknown_sensor_is_not_a_runout(self):
+        d = self.make(runout_empties_spool=True)
+        self.runout(d, sensor=None)
+        self.assertIsNone(d._last_runout)
+
+    def test_pause_inside_a_tool_change_never_empties_the_spool(self):
+        d = self.make(runout_empties_spool=True)
+        self.runout(d, slot="None")                           # no tray feeding: the filament is retracted
+        self.assertIsNotNone(d._last_runout)                  # still logged
+        self.assertFalse(d._last_runout["certain"])
+        self.assertEqual(d.emptied, [])
+
+    def test_one_pause_is_one_runout(self):
+        d = self.make()
+        self.runout(d)
+        self.poll(d, "paused", 1000, "1A")
+        self.poll(d, "paused", 1000, "1A")
+        self.assertEqual(len(d.noted), 1)
+
+    def test_a_second_pause_after_resume_is_a_second_runout(self):
+        d = self.make()
+        self.runout(d)
+        d._toolhead_filament = True
+        self.poll(d, "printing", 1000, "1A")
+        d._toolhead_filament = False
+        self.poll(d, "paused", 1000, "1A")
+        self.assertEqual(len(d.noted), 2)
+
+
+class EmptySpoolTests(unittest.TestCase):
+    """_db_empty_spool against a fake FilaMan service."""
+
+    def run_with(self, remaining):
+        from creality_cfs import driver as drv
+
+        calls = []
+
+        class Spool:
+            remaining_weight_g = remaining
+
+        class Service:
+            def __init__(self, db):
+                pass
+
+            async def get_spool(self, spool_id):
+                return Spool()
+
+            async def record_adjustment(self, spool, kind, at, **kw):
+                calls.append((kind, kw))
+
+        class Session:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        saved = drv.SpoolService, drv.async_session_maker
+        drv.SpoolService, drv.async_session_maker = Service, Session
+        try:
+            d = drv.Driver(1, {"moonraker_url": "http://printer:7125"}, lambda e: None)
+            run(d._db_empty_spool(11))
+        finally:
+            drv.SpoolService, drv.async_session_maker = saved
+        return calls
+
+    def test_remaining_weight_is_taken_to_zero_with_a_note(self):
+        (kind, kw), = self.run_with(412.5)
+        self.assertEqual(kind, "relative")
+        self.assertEqual(kw["delta_weight_g"], -412.5)
+        self.assertEqual(kw["source"], "creality_cfs")
+        self.assertIn("412.5 g", kw["note"])
+
+    def test_an_already_empty_or_unknown_weight_is_left_alone(self):
+        self.assertEqual(self.run_with(0), [])
+        self.assertEqual(self.run_with(None), [])
+
+
 class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
     def cfs_box(self, connected=True):
         unit = {"state": "connect" if connected else "disconnect", "filament": "A"}
