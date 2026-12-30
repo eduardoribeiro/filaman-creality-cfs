@@ -90,6 +90,12 @@ The driver implements FilaMan's optional `get_display_state()` hook, so the disp
 
 FilaMan's own *Print Jobs* page does not show live data; it only lists the job and, when the print ends, its spools and grams.
 
+## Printer quirks
+- **SparkX i7: pause and resume are never answered.** `POST /printer/print/pause` and `/resume` take effect but the request does not return; resuming takes about a minute. Do not send a second command while it is working. FilaMan itself only reads, so this only matters if you drive the printer through Moonraker yourself.
+- **SparkX i7: start prints from the printer screen.** A print started through Moonraker's API skips the screen's CFS checks (it can pause at layer 0 on a "filament run out" prompt) and Moonraker may report it as cancelled while the printer keeps printing. The plugin books what the printer extrudes, but the job state can be wrong.
+- **CFS unplugged mid-print (SparkX i7):** the printer notices after about 45 s and pauses itself (`box.state` becomes `disconnect`). Nothing is booked while the CFS is missing. After replugging, the trays and spool assignments come back, but the print stays paused until you resume it.
+- **Start of a print:** Moonraker keeps the print at `standby` for several minutes while the printer heats, levels and purges (about 12 minutes on the i7), so FilaMan shows "Preparing" until extrusion starts.
+
 ## CFS model name
 Each CFS unit in the plugin's slot summary (`ams_units`) carries `model_name` and `cfs_type`. The SparkX i7 reports `box.type` (for example `CFS-lite`, shown as **CFS Lite**). The K2 reports no type, and the K1 is assumed not to either: both are always shown as a regular **CFS**, because a CFS-C cannot be told apart from a regular CFS on the K1 adapter kit. FilaMan's own screens still label every unit "AMS A", "AMS B", ... and ignore these fields; they are there for when FilaMan lets a driver name its units.
 
