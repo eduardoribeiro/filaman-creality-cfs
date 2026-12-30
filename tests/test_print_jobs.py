@@ -869,6 +869,85 @@ class LockScopeTests(FakeDriverMixin, unittest.TestCase):
         self.assertFalse(any(held))
 
 
+class EventLogTests(FakeDriverMixin, unittest.TestCase):
+    """What the log says about the printer, so a bad print can be reconstructed afterwards."""
+
+    def capture(self):
+        import logging
+
+        from creality_cfs import driver as drv
+
+        records = []
+
+        class Catch(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = Catch(level=logging.INFO)
+        old = drv.logger.level
+        drv.logger.setLevel(logging.INFO)
+        drv.logger.addHandler(handler)
+
+        def done():
+            drv.logger.removeHandler(handler)
+            drv.logger.setLevel(old)
+            return [(r.levelname, r.getMessage()) for r in records]
+
+        return done
+
+    def cfs_box(self):
+        return {"T1": {"state": "connect", "filament": "A"}}
+
+    def test_print_start_pause_resume_and_end_are_logged(self):
+        d = self.make(enable_print_jobs=False)
+        done = self.capture()
+        self.poll(d, "standby", 0)
+        self.poll(d, "printing", 0, "1A")
+        self.poll(d, "printing", 500, "1A")             # no change: no line
+        self.poll(d, "paused", 500, "1A")
+        self.poll(d, "printing", 500, "1A")
+        self.poll(d, "complete", 900, "1A")
+        lines = [m for lvl, m in done() if "print " in m and "->" in m]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("standby -> printing", lines[0])
+        self.assertIn("printing -> paused", lines[1])
+        self.assertIn("paused -> printing", lines[2])
+        self.assertIn("printing -> complete", lines[3])
+
+    def test_an_idle_printer_logs_nothing_about_state(self):
+        d = self.make(enable_print_jobs=False)
+        done = self.capture()
+        self.poll(d, "standby", 0)
+        self.poll(d, "complete", 0)
+        self.assertEqual([m for _, m in done() if "->" in m], [])
+
+    def test_cfs_detected_lost_and_back(self):
+        d = self.make(enable_print_jobs=False)
+        d._has_cfs = False
+        done = self.capture()
+        d._rebuild_slots(self.cfs_box(), {}, None)
+        d._rebuild_slots(self.cfs_box(), {}, None)     # still there: no second line
+        d._rebuild_slots({}, {}, None)
+        d._rebuild_slots(self.cfs_box(), {}, None)
+        lines = done()
+        self.assertEqual([lvl for lvl, _ in lines], ["INFO", "INFO", "INFO"])
+        self.assertIn("detected (1 unit)", lines[0][1])
+        self.assertIn("no longer reported", lines[1][1])
+        self.assertNotIn("nothing is booked", lines[1][1])
+        self.assertIn("connected again", lines[2][1])
+
+    def test_cfs_lost_during_a_print_is_a_warning(self):
+        d = self.make(enable_print_jobs=False)
+        d._rebuild_slots(self.cfs_box(), {}, None)
+        self.poll(d, "printing", 0, "1A")
+        done = self.capture()
+        d._rebuild_slots({}, {}, None)
+        lines = done()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0][0], "WARNING")
+        self.assertIn("nothing is booked until it is back", lines[0][1])
+
+
 class CfsGlitchTests(FakeDriverMixin, unittest.TestCase):
     def cfs_box(self, connected=True):
         unit = {"state": "connect" if connected else "disconnect", "filament": "A"}
