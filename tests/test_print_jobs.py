@@ -505,6 +505,100 @@ class LongPullBackTests(FakeDriverMixin, unittest.TestCase):
         self.assertIn("already booked", cm.output[0])
 
 
+class LearnedReserveTests(FakeDriverMixin, unittest.TestCase):
+    """The reserve follows the longest pull-back a printer shows (new printers differ)."""
+
+    def pull_back(self, d, counter, mm, slot="1A"):
+        """A pull-back in 5 mm steps while the tray still reports as active."""
+        left = mm
+        while left > 0:
+            step = min(5.0, left)
+            counter -= step
+            left -= step
+            self.poll(d, "printing", counter, slot)
+        return counter
+
+    def start(self, d):
+        self.poll(d, "printing", 0, "1A")
+        counter = 0.0
+        for _ in range(6):
+            counter += 250.0
+            self.poll(d, "printing", counter, "1A")
+        return counter
+
+    def test_a_normal_pull_back_keeps_the_default(self):
+        d = self.make(enable_print_jobs=False)
+        self.assertEqual(d._reserve_mm, reserve())
+        counter = self.start(d)
+        self.pull_back(d, counter, 36.0)                 # K2
+        self.assertEqual(d._reserve_mm, reserve())
+
+    def test_a_longer_pull_back_raises_the_reserve_for_the_next_tool_change(self):
+        from creality_cfs.driver import RETRACT_RESERVE_MARGIN
+
+        d = self.make(enable_print_jobs=False)
+        counter = self.start(d)
+        counter = self.pull_back(d, counter, 200.0)      # a printer we have never seen
+        self.assertAlmostEqual(d._reserve_mm, 200.0 * RETRACT_RESERVE_MARGIN, places=1)
+        # Next tool change: the longer pull-back is now fully covered, nothing is over-booked.
+        for _ in range(8):
+            counter += 250.0
+            self.poll(d, "printing", counter, "1A")
+        import logging
+
+        from creality_cfs import driver as drv
+
+        records = []
+
+        class Catch(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = Catch(level=logging.WARNING)
+        drv.logger.addHandler(handler)
+        try:
+            self.pull_back(d, counter, 200.0)
+        finally:
+            drv.logger.removeHandler(handler)
+        self.assertEqual([r.getMessage() for r in records], [])   # no "already booked"
+
+    def test_the_reserve_never_exceeds_the_cap(self):
+        from creality_cfs.driver import RETRACT_RESERVE_MAX_MM
+
+        d = self.make(enable_print_jobs=False)
+        counter = self.start(d)
+        self.pull_back(d, counter, 1200.0)
+        self.assertEqual(d._reserve_mm, RETRACT_RESERVE_MAX_MM)
+
+    def test_extruding_again_ends_a_pull_back(self):
+        d = self.make(enable_print_jobs=False)
+        counter = self.start(d)
+        counter = self.pull_back(d, counter, 50.0)
+        counter += 60.0                                  # extrusion in between
+        self.poll(d, "printing", counter, "1A")
+        self.pull_back(d, counter, 50.0)
+        # 50 + 50 would be 150 mm of reserve if the two were added; they are not.
+        self.assertEqual(d._reserve_mm, reserve())
+
+    def test_the_configured_value_is_the_floor(self):
+        d = self.make(enable_print_jobs=False, retract_reserve_mm=200)
+        self.assertEqual(d._reserve_mm, 200.0)
+        counter = self.start(d)
+        self.pull_back(d, counter, 40.0)
+        self.assertEqual(d._reserve_mm, 200.0)           # never lowered by a short pull-back
+
+    def test_bad_configured_values_fall_back_or_are_clamped(self):
+        from creality_cfs.driver import RETRACT_RESERVE_MAX_MM
+
+        self.assertEqual(self.make(retract_reserve_mm="abc")._reserve_mm, reserve())
+        self.assertEqual(self.make(retract_reserve_mm=5)._reserve_mm, 20.0)
+        self.assertEqual(self.make(retract_reserve_mm=9999)._reserve_mm, RETRACT_RESERVE_MAX_MM)
+
+    def test_health_shows_the_reserve(self):
+        d = self.make()
+        self.assertEqual(d.health()["retract_reserve_mm"], reserve())
+
+
 class AttributionTests(FakeDriverMixin, unittest.TestCase):
     def test_unknown_slot_never_falls_back_to_last_spool(self):
         d = self.make(enable_print_jobs=False)

@@ -38,6 +38,14 @@
         "description": "Creates a FilaMan Print Job when a print starts and completes it when it ends, with grams per spool. Spools are not deducted twice: the job reuses the live-tracked consumption. Requires live consumption tracking.",
         "default": true
       },
+      "retract_reserve_mm": {
+        "type": "number",
+        "title": "Pull-back reserve (mm)",
+        "description": "Length held back on the feeding CFS tray, because the printer pulls filament back before a tool change and that length was never consumed. The default (120) covers the K2 and SparkX i7; the plugin raises it by itself on a printer that pulls back more. Only change it if you see 'already booked' warnings.",
+        "default": 120,
+        "minimum": 20,
+        "maximum": 400
+      },
       "enable_ws_writeback": {
         "type": "boolean",
         "title": "[Experimental] Sync Assigned Spools to CFS Touchscreen (Port 9999)",
