@@ -1,19 +1,28 @@
 # FilaMan – Creality (Moonraker / CFS)
 
 A [FilaMan](https://github.com/Fire-Devils/filaman-system) **driver plugin** for Creality Klipper printers
-(K1, K1C, K1 Max, K2, SparkX i7, Hi, Ender-3 V3) via Moonraker and the Creality WebSocket (port 9999).
+via Moonraker (and, optionally, the Creality WebSocket on port 9999). It books the filament a print really used to the
+right spool, also on printers with one or more **CFS** units, and shows the printer's state in FilaMan.
 
-- Auto-detects single-toolhead printers and chained CFS boxes (T1–T4, plus external spool)
-- Live slot telemetry (material, colour, humidity, temperature)
-- Automatic filament consumption tracking booked against the assigned spool (`enable_consumption_tracking`, on by default)
-- FilaMan **Print Jobs**: one job per print with grams per spool, no double deduction, resumes after a restart (`enable_print_jobs`, on by default; see [docs/setup.md](docs/setup.md#print-jobs))
-- Plugin icon in the FilaMan sidebar and admin list
-- **Experimental, off by default:** push spools assigned in FilaMan to the CFS touchscreen (enable `enable_ws_writeback` in the printer config; not yet tested on real hardware)
+**Tested on real hardware:** K1 (single toolhead, no CFS), **K2** (two chained CFS) and **SparkX i7** (one CFS Lite).
+K1C, K1 Max, Hi and Ender-3 V3 are expected to work from their published Moonraker output but are untested (see [Tested hardware](docs/setup.md#tested-hardware)).
+
+## What it does
+- **Consumption tracking:** books extruded filament live to the spool in the active slot (`enable_consumption_tracking`, on by default). A spool is only charged when the slot is certain; with no active tray, no assigned spool, or a CFS that is briefly not reported, nothing is booked and a warning is logged instead of guessing.
+- **CFS tool changes:** the gap between two trays goes to the incoming tray, and filament the printer pulls back before a swap is credited back instead of being charged to the outgoing spool. The length held back for that adapts to the printer (`retract_reserve_mm` is the floor).
+- **Print Jobs:** one FilaMan job per print with the grams per spool, planned grams read from Moonraker or the G-code footer, no double deduction, and it resumes the same job after a FilaMan or plugin restart (`enable_print_jobs`, on by default; see [Print Jobs](docs/setup.md#print-jobs)).
+- **Live state in FilaMan:** progress, temperatures, the feeding tray and a state that says what the printer is doing (Printing, Paused, **Preparing** while it heats, levels and purges, Finished, Failed), plus the CFS model per unit (CFS, CFS Lite).
+- **Slots and auto-detection:** single toolhead printers, chained CFS boxes (T1–T4) and the external spool, with material, colour, humidity and temperature per slot.
+- **Robust against a flaky connection:** failed polls back off and recover by themselves; `health()` shows the last error and when the printer was last reached. Optional Moonraker API key.
+- **Works with Slicer Link and Creality Print:** see [Slicer Link](docs/setup.md#slicer-link).
+- **Experimental, off by default:** push spools assigned in FilaMan to the CFS touchscreen (`enable_ws_writeback`; not yet tested on real hardware).
+
+Not covered yet: printing from the external spool has not been confirmed on hardware (nothing is booked when the spool is unknown), and RFID data and auto-matching of spools are on the [roadmap](docs/roadmap.md).
 
 ## Install
 1. Download `creality_cfs-<version>.zip` from the [latest release](../../releases/latest).
 2. FilaMan → Admin → Plugins → **Upload ZIP** (or install from the catalog once listed).
-3. Add a printer using the *Creality (Moonraker / CFS)* driver and set the Moonraker URL (e.g. `http://192.168.0.229:7125`).
+3. Add a printer using the *Creality (Moonraker / CFS)* driver and set the Moonraker URL (e.g. `http://192.168.1.50:7125`).
 
 Requirements: Moonraker reachable from FilaMan; for touchscreen write-back, port 9999 reachable on the printer.
 See [docs/setup.md](docs/setup.md).
