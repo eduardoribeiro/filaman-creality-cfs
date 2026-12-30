@@ -12,6 +12,7 @@
 | `enable_consumption_tracking` | `true` | Book extruded filament to the active spool live. Off = no deductions and no Print Jobs; print state stays visible in health |
 | `enable_print_jobs` | `true` | Create/complete a FilaMan Print Job per print (needs tracking on) |
 | `retract_reserve_mm` | `120` | Length held back on the feeding CFS tray for the pull-back before a tool change (20-400). The plugin raises it by itself when a printer pulls back more; this value is the floor |
+| `runout_empties_spool` | `false` | When the print pauses because the filament ran out, set the feeding spool's remaining weight to zero (FilaMan then marks it empty). A run-out is always logged and noted on the Print Job; this only controls whether the spool is corrected. Not yet confirmed on hardware |
 | `enable_ws_writeback` | `false` | **Experimental**, untested on real hardware. CFS only; turn on in the printer config to push assigned spools to the touchscreen |
 | `ws_port` | `9999` | |
 | `poll_interval_seconds` | `5` | 2–60 |
@@ -24,6 +25,14 @@ If Moonraker cannot be reached (printer off, network down, wrong key) the driver
 
 ## What the log shows
 Besides warnings, the driver logs at INFO the moments that explain a print afterwards: every print state change (`printing -> paused`, `paused -> printing`, `printing -> complete`, ...) with the length used so far, and the CFS being detected, no longer reported or connected again. A CFS that disappears during a print is a warning ("nothing is booked until it is back"); while idle it is info. Nothing is logged for a poll where nothing changed.
+
+## When a tray runs out
+Creality printers watch the toolhead for filament and pause the print when it disappears (`pause_on_runout`); the CFS then looks for a refill from another tray of the same material (`BOX_CHECK_MATERIAL_REFILL`, `auto_refill`). The plugin treats a pause with the toolhead sensor reporting no filament as a run-out of the spool that was feeding:
+- it logs a warning naming the slot and spool (FilaMan's remaining weight for it is probably too high) and keeps the last one in `health()` as `last_runout`;
+- it adds the run-out to the open Print Job's data (`runouts`);
+- with `runout_empties_spool` on it takes that spool's remaining weight to zero with an adjustment event noting how much was on record, and FilaMan marks it empty. It only does so when a tray is positively feeding at the moment of the pause: a pause inside a tool change also reads "no filament" (the filament is retracted) and that spool is fine, so it is logged but left alone.
+
+If the CFS refills from another tray the print continues on that tray and is booked to its spool like any tool change. This is based on the printers' own configuration; it has not been confirmed by a real run-out yet.
 
 ## Slot indexing
 `<box>-<tray>`: `0-0..3-3` are CFS T1–T4 trays A–D; `255-0` is the external spool; `0-0` alone for a single toolhead.
