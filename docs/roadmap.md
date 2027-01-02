@@ -19,12 +19,12 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Filament extruded while Moonraker was unreachable mid-print is not booked on a CFS printer (0.14.1); a warning when the printer prints while Moonraker says `standby` (0.15.0)
 - Listed in FilaMan's plugin catalog (0.15.0 is the listed version; new versions need a catalog issue, so releases are submitted in batches)
 - The learned pull-back reserve is kept across restarts
+- Settings validation with one clear message, retrying write-back, your own material codes (`material_codes`), replay tests on real traces and mypy in CI
 - Purge/flush is booked like any other filament: verified on the K2 and the SparkX i7, per-spool grams match the weight drop
 
 ## Correctness & robustness
 3. Consumption is attributed to the slot active *at poll time*; tool changes between polls (default 5 s) can be misattributed. The tool-change gap, the pull-back credit and the reserve cover this in practice (no misattribution seen on the K2 or the i7), so the priority is low. Subscribing to Moonraker's WebSocket (`notify_status_update`) would attribute per tool change.
-5. Material map has 9 codes; unknown codes pass through raw. Make it extensible and add more Creality types.
-6. WS write-back opens a socket per push, with no retry, no ack check and plaintext `ws://`. Add retry/backoff and verify the reply (then it can leave experimental).
+6. WS write-back: it now retries (three tries) but still does not check the printer's reply, because the format is unknown; read it from a real run with debug logging (`write-back replies`), then verify it and let the feature leave experimental. It also still uses plaintext `ws://` (the printer offers nothing else).
 
 ## Features
 9. Read CFS RFID tag data / remaining length per slot (`has_rfid` is `false` today) to auto-create/match spools and sync remaining weight.
@@ -33,11 +33,10 @@ Items are checked against the current driver; "done" items are listed so they ar
 13. Validate more models (K1C, K1 Max, Hi, Ender-3 V3, K2 Plus). CFS Lite against CFS is verified (SparkX i7 against K2).
 
 ## Quality
-14. Fake Moonraker/WS server fixtures for integration tests (Print Job lifecycle end to end); type-check (mypy/pyright); split `driver.py` (about 1,500 lines) into protocol/parsing, consumption, print-job and slot-model modules.
-15. Stricter config schema (URL pattern/format validation).
+14. Split `driver.py` (about 1,800 lines) into protocol/parsing, consumption, print-job and slot-model modules. The replay tests on real traces and mypy are in place to make that safe.
 
 ## Small items found on real prints
-- While a CFS is unplugged mid-print the toolhead slot shows as `0-0`, the same index as CFS 1A. Cosmetic: nothing is booked then, but a distinct index would be clearer.
+- While a CFS is unplugged mid-print the driver reports a "Toolhead 1" slot at `0-0`, carrying the spool assigned to CFS 1A (both use FilaMan's slot 0). It looks odd but is protective: reporting no spool there could clear the 1A assignment, and an empty slot list keeps the old rows. Changing it needs a live check of how FilaMan reacts, so it is left as is.
 - Re-run a short K2 print on the current version to confirm the pull-back credit with the 120 mm reserve.
 - Still to try on the K2: slicer remap, a slot without an assigned spool, a tray running empty, FilaMan down during a print. External-spool printing needs a hardware setup first.
 

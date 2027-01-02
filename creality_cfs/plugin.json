@@ -79,6 +79,11 @@
         "minimum": 2,
         "maximum": 60
       },
+      "material_codes": {
+        "type": "string",
+        "title": "Extra material codes",
+        "description": "Optional. Names for Creality material codes this plugin does not know, as code=NAME pairs separated by commas, for example 01001=PLA, 02001=PETG. Your entries win over the built-in ones. An unknown code is logged once and shown as the raw code."
+      },
       "default_density_g_cm3": {
         "type": "number",
         "title": "Default Density (g/cm³)",
