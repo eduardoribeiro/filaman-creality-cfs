@@ -17,21 +17,13 @@ from app.models import Filament, PrintJob, PrintJobUsage, PrinterSlot, Spool
 from app.services.print_job_service import cancel_job, complete_job, get_job
 from app.services.spool_service import SpoolService
 
+from .base import DriverBase
 from .constants import logger
 from .parsing import _mm_to_grams, slot_no_implies_cfs
 from .plan import compare_plan, plan_check_note, planned_usage_rows, usage_override
 
 
-class Store:
-    # Set by Driver (and BaseDriver); declared here so the mixin is type-checked on its own.
-    printer_id: int
-    driver_key: str
-    _slot_spools: dict[str, int]
-    _active_spool_id: int | None
-    _print_filename: str
-    _default_density: float
-    _default_diameter: float
-
+class Store(DriverBase):
     async def _restore_assignments_from_db(self) -> None:
         """Reload existing slot -> spool assignments from FilaMan DB on startup."""
         try:

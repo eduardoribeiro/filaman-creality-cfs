@@ -143,7 +143,7 @@ DETAILS = {"color": "ff0000", "type": "PLA", "vendor": "V", "name": "N", "minTem
 
 class WriteBackRetryTests(FakeDriverMixin, unittest.TestCase):
     def push(self, session, **cfg):
-        from creality_cfs import driver as drv
+        from creality_cfs import slots as drv   # the retry loop lives here
 
         self.addCleanup(setattr, drv, "WS_RETRY_DELAY_S", drv.WS_RETRY_DELAY_S)
         drv.WS_RETRY_DELAY_S = 0
@@ -188,7 +188,7 @@ class WriteBackRetryTests(FakeDriverMixin, unittest.TestCase):
             def ws_connect(self, url, **kwargs):
                 raise asyncio.CancelledError()
 
-        from creality_cfs import driver as drv
+        from creality_cfs import slots as drv   # the retry loop lives here
 
         self.addCleanup(setattr, drv, "WS_RETRY_DELAY_S", drv.WS_RETRY_DELAY_S)
         drv.WS_RETRY_DELAY_S = 0
