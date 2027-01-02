@@ -19,6 +19,7 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Filament extruded while Moonraker was unreachable mid-print is not booked on a CFS printer (0.14.1); a warning when the printer prints while Moonraker says `standby` (0.15.0)
 - Listed in FilaMan's plugin catalog (0.15.0 is the listed version; new versions need a catalog issue, so releases are submitted in batches)
 - The learned pull-back reserve is kept across restarts
+- `driver.py` split into modules (a pure move, checked against the original function by function); every module keeps logging under the driver's logger name
 - Settings validation with one clear message, retrying write-back, your own material codes (`material_codes`), replay tests on real traces and mypy in CI
 - Purge/flush is booked like any other filament: verified on the K2 and the SparkX i7, per-spool grams match the weight drop
 
@@ -33,7 +34,7 @@ Items are checked against the current driver; "done" items are listed so they ar
 13. Validate more models (K1C, K1 Max, Hi, Ender-3 V3, K2 Plus). CFS Lite against CFS is verified (SparkX i7 against K2).
 
 ## Quality
-14. Split `driver.py` (about 1,800 lines) into protocol/parsing, consumption, print-job and slot-model modules. The replay tests on real traces and mypy are in place to make that safe.
+14. `driver.py` is split into `constants`, `parsing`, `plan`, `display` (pure functions) and `store` (the database methods, a mixin of `Driver`); `driver.py` keeps about 1,170 lines. What is left (polling, consumption, print-job lifecycle, slot model) shares a lot of live state, so splitting it further would mostly add indirection; do it only if it starts to hurt.
 
 ## Small items found on real prints
 - While a CFS is unplugged mid-print the driver reports a "Toolhead 1" slot at `0-0`, carrying the spool assigned to CFS 1A (both use FilaMan's slot 0). It looks odd but is protective: reporting no spool there could clear the 1A assignment, and an empty slot list keeps the old rows. Changing it needs a live check of how FilaMan reacts, so it is left as is.

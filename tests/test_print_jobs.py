@@ -1122,13 +1122,15 @@ class EmptySpoolTests(unittest.TestCase):
             async def __aexit__(self, *exc):
                 return False
 
-        saved = drv.SpoolService, drv.async_session_maker
-        drv.SpoolService, drv.async_session_maker = Service, Session
+        from creality_cfs import store as st   # the database code lives here
+
+        saved = st.SpoolService, st.async_session_maker
+        st.SpoolService, st.async_session_maker = Service, Session
         try:
             d = drv.Driver(1, {"moonraker_url": "http://printer:7125"}, lambda e: None)
             run(d._db_empty_spool(11))
         finally:
-            drv.SpoolService, drv.async_session_maker = saved
+            st.SpoolService, st.async_session_maker = saved
         return calls
 
     def test_remaining_weight_is_taken_to_zero_with_a_note(self):
@@ -1456,11 +1458,13 @@ class FinalizeWiringTests(FakeDriverMixin, unittest.TestCase):
         async def fake_cancel(db, j):
             calls.append(("cancel",))
 
+        from creality_cfs import store as st   # the database code lives here
+
         d = drv.Driver(1, {"moonraker_url": "http://printer:7125"}, lambda e: None)   # real _db_finalize_job
-        with mock.patch.object(drv, "async_session_maker", lambda: Session()), \
-             mock.patch.object(drv, "get_job", fake_get_job), \
-             mock.patch.object(drv, "complete_job", fake_complete), \
-             mock.patch.object(drv, "cancel_job", fake_cancel):
+        with mock.patch.object(st, "async_session_maker", lambda: Session()), \
+             mock.patch.object(st, "get_job", fake_get_job), \
+             mock.patch.object(st, "complete_job", fake_complete), \
+             mock.patch.object(st, "cancel_job", fake_cancel):
             run(d._db_finalize_job(7, success, state))
         return job, calls
 
