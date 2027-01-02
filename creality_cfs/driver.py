@@ -61,6 +61,12 @@ BACKOFF_MAX_S = 30
 MAX_ERROR_LEN = 200
 
 
+def _ws_timeout(seconds: float) -> Any:
+    """``ws_connect`` timeout: aiohttp 3.11 wants a ClientWSTimeout, older 3.x a plain float."""
+    ws_timeout = getattr(aiohttp, "ClientWSTimeout", None)
+    return ws_timeout(ws_close=seconds) if ws_timeout is not None else seconds
+
+
 def _parse_creality_color(raw: Any) -> str:
     """Convert Creality's 7-char '0ffffff' color string to 'FFFFFF'."""
     if not raw or str(raw) in ("-1", "None", "none", ""):
@@ -1529,8 +1535,7 @@ class Driver(BaseDriver):
 
         ws_url = f"ws://{host}:{self._ws_port}/"
         try:
-            # A plain float works on every aiohttp 3.x; ClientWSTimeout only exists from 3.11.
-            async with self._session.ws_connect(ws_url, timeout=5.0) as ws:  # type: ignore[arg-type]
+            async with self._session.ws_connect(ws_url, timeout=_ws_timeout(5.0)) as ws:
                 await ws.send_str(json.dumps({"ModeCode": "heart_beat"}))
                 try:
                     await asyncio.wait_for(ws.receive(), timeout=1.0)
