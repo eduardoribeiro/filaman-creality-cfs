@@ -1,0 +1,88 @@
+name: Bug report
+description: Something is wrong with a Creality printer, the CFS, consumption or Print Jobs
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The printer and the log lines tell me the most, so please fill those in.
+        The plugin is called **Creality (Moonraker / CFS)**; you can see its version in FilaMan under **Admin → Plugins**.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect instead? For weights, say which spool and roughly how many grams are off.
+    validations:
+      required: true
+  - type: dropdown
+    id: printer
+    attributes:
+      label: Printer
+      options:
+        - SparkX i7
+        - K2 (Plus / Pro / base)
+        - K1 / K1C / K1 Max
+        - Hi
+        - Ender-3 V3
+        - Other Creality Klipper printer
+    validations:
+      required: true
+  - type: dropdown
+    id: filament-system
+    attributes:
+      label: Filament system
+      options:
+        - None (single toolhead, spool holder)
+        - CFS (one unit)
+        - CFS (two or more chained units)
+        - CFS Lite
+        - CFS Mini / Nano
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: print-start
+    attributes:
+      label: How was the print started?
+      options:
+        - From the printer's touchscreen
+        - From Creality Print or the Creality app
+        - Through Moonraker (Fluidd, Mainsail, an API call)
+        - Not related to a print
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      placeholder: "0.16.0"
+    validations:
+      required: true
+  - type: input
+    id: filaman-version
+    attributes:
+      label: FilaMan version
+      placeholder: "3.14.2"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: |
+        The plugin logs under `app.plugins.creality_cfs.driver`. On a Docker install, for example:
+        `docker logs filaman-system-app 2>&1 | grep creality_cfs | tail -100`
+        Lines from a little before the problem until after it are the most useful (print state changes, "not booked" warnings, poll failures). Remove anything private, such as IP addresses.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots of the FilaMan Print Job or the spool history, the G-code file name, whether you paused or cancelled the print, whether FilaMan or the plugin was restarted meanwhile.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before sending
+      options:
+        - label: I looked through the existing issues
+          required: true

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A problem with FilaMan itself (not this plugin)
+    url: https://github.com/Fire-Devils/filaman-system/issues
+    about: Spools, locations, the web interface and other plugins are FilaMan's. Only reports about Creality printers and the CFS belong here.
