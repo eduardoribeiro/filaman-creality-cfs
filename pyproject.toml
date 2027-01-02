@@ -6,3 +6,14 @@ extend-exclude = [".filaman-system"]
 [tool.ruff.lint]
 select = ["E", "F", "B"]
 ignore = ["E501"]
+
+[tool.mypy]
+files = ["creality_cfs"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# FilaMan's own code is the runtime, not part of this package: do not analyse it.
+[[tool.mypy.overrides]]
+module = "app.*"
+follow_imports = "skip"

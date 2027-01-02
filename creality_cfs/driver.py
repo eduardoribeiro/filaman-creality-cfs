@@ -356,7 +356,10 @@ def planned_usage_rows(
 def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
     """Actual grams for EVERY usage row (0 when unused), so FilaMan never falls back
     to the planned/measured weight and deducts filament that was not extruded."""
-    return {usage_id: float(used_g.get(spool_id, 0.0)) for usage_id, spool_id in usages}
+    return {
+        usage_id: float(used_g.get(spool_id, 0.0)) if spool_id is not None else 0.0
+        for usage_id, spool_id in usages
+    }
 
 
 class Driver(BaseDriver):
@@ -369,6 +372,7 @@ class Driver(BaseDriver):
         emitter: Callable[[dict[str, Any]], None],
     ):
         super().__init__(printer_id, config, emitter)
+        self._running: bool = False   # also set by BaseDriver; declared so it is type-checked here
         self._moonraker_url = str(config.get("moonraker_url", "")).rstrip("/")
         # Optional Moonraker API key (sent as X-Api-Key). Never logged or put in health().
         self._api_key = str(config.get("api_key") or "").strip()
@@ -1525,7 +1529,8 @@ class Driver(BaseDriver):
 
         ws_url = f"ws://{host}:{self._ws_port}/"
         try:
-            async with self._session.ws_connect(ws_url, timeout=5.0) as ws:
+            # A plain float works on every aiohttp 3.x; ClientWSTimeout only exists from 3.11.
+            async with self._session.ws_connect(ws_url, timeout=5.0) as ws:  # type: ignore[arg-type]
                 await ws.send_str(json.dumps({"ModeCode": "heart_beat"}))
                 try:
                     await asyncio.wait_for(ws.receive(), timeout=1.0)
