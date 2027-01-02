@@ -61,6 +61,12 @@ BACKOFF_MAX_S = 30
 MAX_ERROR_LEN = 200
 
 
+def _ws_timeout(seconds: float) -> Any:
+    """``ws_connect`` timeout: aiohttp 3.11 wants a ClientWSTimeout, older 3.x a plain float."""
+    ws_timeout = getattr(aiohttp, "ClientWSTimeout", None)
+    return ws_timeout(ws_close=seconds) if ws_timeout is not None else seconds
+
+
 def _parse_creality_color(raw: Any) -> str:
     """Convert Creality's 7-char '0ffffff' color string to 'FFFFFF'."""
     if not raw or str(raw) in ("-1", "None", "none", ""):
@@ -356,7 +362,10 @@ def planned_usage_rows(
 def usage_override(usages: list[tuple[int, int | None]], used_g: dict[int, float]) -> dict[int, float]:
     """Actual grams for EVERY usage row (0 when unused), so FilaMan never falls back
     to the planned/measured weight and deducts filament that was not extruded."""
-    return {usage_id: float(used_g.get(spool_id, 0.0)) for usage_id, spool_id in usages}
+    return {
+        usage_id: float(used_g.get(spool_id, 0.0)) if spool_id is not None else 0.0
+        for usage_id, spool_id in usages
+    }
 
 
 class Driver(BaseDriver):
@@ -369,6 +378,7 @@ class Driver(BaseDriver):
         emitter: Callable[[dict[str, Any]], None],
     ):
         super().__init__(printer_id, config, emitter)
+        self._running: bool = False   # also set by BaseDriver; declared so it is type-checked here
         self._moonraker_url = str(config.get("moonraker_url", "")).rstrip("/")
         # Optional Moonraker API key (sent as X-Api-Key). Never logged or put in health().
         self._api_key = str(config.get("api_key") or "").strip()
@@ -1525,7 +1535,7 @@ class Driver(BaseDriver):
 
         ws_url = f"ws://{host}:{self._ws_port}/"
         try:
-            async with self._session.ws_connect(ws_url, timeout=5.0) as ws:
+            async with self._session.ws_connect(ws_url, timeout=_ws_timeout(5.0)) as ws:
                 await ws.send_str(json.dumps({"ModeCode": "heart_beat"}))
                 try:
                     await asyncio.wait_for(ws.receive(), timeout=1.0)

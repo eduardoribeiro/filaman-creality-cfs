@@ -1,0 +1,25 @@
+# SparkX i7, 2026-12-29: a print started through the API runs for ~8 minutes while print_stats says standby, then reports paused with the whole length at once.
+# Columns: seconds since start, print_stats.state, virtual_sdcard.layer, print_stats.filament_used (mm), box.T1.filament.
+seconds,state,layer,counter_mm,tray
+0,standby,15,0.0,C
+7,standby,15,0.0,C
+13,standby,16,0.0,C
+19,standby,16,0.0,C
+26,standby,16,0.0,C
+32,standby,17,0.0,C
+39,standby,17,0.0,C
+45,standby,17,0.0,C
+51,standby,17,0.0,C
+57,standby,17,0.0,C
+64,standby,17,0.0,C
+70,standby,18,0.0,C
+77,standby,18,0.0,C
+83,standby,18,0.0,C
+90,standby,18,0.0,C
+96,paused,0,970.81,C
+102,paused,0,970.81,C
+108,standby,0,0.0,C
+115,standby,0,0.0,C
+121,standby,0,0.0,C
+127,standby,0,0.0,C
+132,standby,0,0.0,C
