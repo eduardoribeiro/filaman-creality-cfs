@@ -15,6 +15,10 @@ Items are checked against the current driver; "done" items are listed so they ar
 - Planned grams read from the G-code footer when Moonraker has none (SparkX i7) (0.10.1)
 - Pull-back reserve raised to 120 mm for the CFS Lite's longer pull-back (0.10.2); it now grows by itself on printers that pull back more, with `retract_reserve_mm` as the floor (0.12.0)
 - "Preparing" display state while the printer heats, levels and purges (0.11.0)
+- Print state changes and the CFS being lost or found are logged (0.13.0); a tray that runs out is noted on the job and can empty the spool in FilaMan (0.14.0, `runout_empties_spool`)
+- Filament extruded while Moonraker was unreachable mid-print is not booked on a CFS printer (0.14.1); a warning when the printer prints while Moonraker says `standby` (0.15.0)
+- Listed in FilaMan's plugin catalog (0.15.0 is the listed version; new versions need a catalog issue, so releases are submitted in batches)
+- The learned pull-back reserve is kept across restarts
 - Purge/flush is booked like any other filament: verified on the K2 and the SparkX i7, per-spool grams match the weight drop
 
 ## Correctness & robustness
@@ -34,7 +38,6 @@ Items are checked against the current driver; "done" items are listed so they ar
 
 ## Small items found on real prints
 - While a CFS is unplugged mid-print the toolhead slot shows as `0-0`, the same index as CFS 1A. Cosmetic: nothing is booked then, but a distinct index would be clearer.
-- Persist the learned pull-back reserve across restarts (it starts from the floor again today).
 - Re-run a short K2 print on the current version to confirm the pull-back credit with the 120 mm reserve.
 - Still to try on the K2: slicer remap, a slot without an assigned spool, a tray running empty, FilaMan down during a print. External-spool printing needs a hardware setup first.
 

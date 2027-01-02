@@ -448,7 +448,8 @@ class Driver(BaseDriver):
         self._job_recovered = False
         self._job_plan_saved = False
         self._gcode_plan_attempts = 0
-        self._job_progress_saved: tuple[float, bool] | None = None
+        self._job_progress_saved: tuple[float, bool, float] | None = None
+        self._reserve_loaded = False   # the learned reserve is read back once per run
 
     def validate_config(self) -> None:
         if not self._moonraker_url.startswith(("http://", "https://")):
@@ -1064,6 +1065,7 @@ class Driver(BaseDriver):
     # printer-booked ``print_consumption`` events and does not deduct again.
 
     async def _open_job(self, filename: str, used_mm: float, duration_s: float) -> None:
+        await self._restore_reserve()
         existing = await self._db_find_pending_job()
         if existing is not None:
             seen_mm = existing.get("seen_mm")
@@ -1074,7 +1076,11 @@ class Driver(BaseDriver):
                 self._job_used_g = existing["used_g"]
                 self._job_booked_mm = existing["booked_mm"]
                 self._job_plan_saved = existing["has_plan"]
-                self._job_progress_saved = (float(seen_mm), bool(existing.get("has_cfs")))
+                self._job_progress_saved = (
+                    float(seen_mm),
+                    bool(existing.get("has_cfs")),
+                    round(self._reserve_mm, 1),
+                )
                 if existing.get("has_cfs"):
                     self._cfs_seen = True
                 downtime_mm = max(0.0, used_mm - seen_mm)
@@ -1136,19 +1142,30 @@ class Driver(BaseDriver):
         so a restart resumes from it instead of guessing from the booked length."""
         if self._job_id is None:
             return
-        progress = (round(self._accounted_mm(), 1), self._has_cfs or self._cfs_seen)
+        progress = (
+            round(self._accounted_mm(), 1),
+            self._has_cfs or self._cfs_seen,
+            round(self._reserve_mm, 1),
+        )
         if progress == self._job_progress_saved:
             return
         self._job_progress_saved = progress
-        await self._db_save_job_progress(self._job_id, progress[0], progress[1])
+        await self._db_save_job_progress(self._job_id, progress[0], progress[1], progress[2])
 
-    async def _db_save_job_progress(self, job_id: int, seen_mm: float, has_cfs: bool) -> None:
+    async def _db_save_job_progress(
+        self, job_id: int, seen_mm: float, has_cfs: bool, reserve_mm: float | None = None
+    ) -> None:
         try:
             async with async_session_maker() as db:
                 job = await get_job(db, job_id)
                 if job is None or job.status != "pending":
                     return
-                job.meta = {**(job.meta or {}), "seen_mm": seen_mm, "has_cfs": has_cfs}
+                job.meta = {
+                    **(job.meta or {}),
+                    "seen_mm": seen_mm,
+                    "has_cfs": has_cfs,
+                    **({"reserve_mm": reserve_mm} if reserve_mm is not None else {}),
+                }
                 await db.commit()
         except Exception as exc:
             logger.warning("creality_cfs printer %s failed to save job progress: %s", self.printer_id, exc)
@@ -1225,6 +1242,38 @@ class Driver(BaseDriver):
                 await db.commit()
         except Exception as exc:
             logger.warning("creality_cfs printer %s failed to save job plan: %s", self.printer_id, exc)
+
+    async def _db_load_reserve(self) -> float | None:
+        """Pull-back reserve learned by an earlier run, read from this printer's latest jobs."""
+        try:
+            async with async_session_maker() as db:
+                result = await db.execute(
+                    select(PrintJob)
+                    .where(PrintJob.printer_id == self.printer_id)
+                    .order_by(PrintJob.id.desc())
+                    .limit(10)
+                )
+                for job in result.scalars().all():
+                    meta = job.meta or {}
+                    if meta.get("driver") == self.driver_key and meta.get("reserve_mm") is not None:
+                        return float(meta["reserve_mm"])
+        except Exception as exc:
+            logger.warning("creality_cfs printer %s reserve lookup failed: %s", self.printer_id, exc)
+        return None
+
+    async def _restore_reserve(self) -> None:
+        """Start from the reserve a previous run learned instead of from the floor."""
+        if self._reserve_loaded:
+            return
+        self._reserve_loaded = True
+        stored = await self._db_load_reserve()
+        if stored is not None and stored > self._reserve_mm:
+            self._reserve_mm = min(RETRACT_RESERVE_MAX_MM, stored)
+            logger.info(
+                "creality_cfs printer %s: holding back %.1f mm per tray, as learned before",
+                self.printer_id,
+                self._reserve_mm,
+            )
 
     async def _db_find_pending_job(self) -> dict[str, Any] | None:
         try:

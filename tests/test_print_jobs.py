@@ -95,11 +95,20 @@ class FakeDriverMixin:
             d.jobs[jid]["used_g"] = dict(used_g)
             d.jobs[jid]["booked_mm"] = booked_mm
 
-        async def save_progress(jid, seen_mm, has_cfs):
+        async def save_progress(jid, seen_mm, has_cfs, reserve_mm=None):
             d.jobs[jid]["seen_mm"] = seen_mm
             d.jobs[jid]["has_cfs"] = has_cfs
+            if reserve_mm is not None:
+                d.jobs[jid]["reserve_mm"] = reserve_mm
+
+        async def load_reserve():
+            for jid in sorted(d.jobs, reverse=True):
+                if d.jobs[jid].get("reserve_mm") is not None:
+                    return d.jobs[jid]["reserve_mm"]
+            return None
 
         d._db_save_job_progress = save_progress
+        d._db_load_reserve = load_reserve
 
         async def finalize(jid, success, state):
             j = d.jobs[jid]
@@ -597,6 +606,70 @@ class LearnedReserveTests(FakeDriverMixin, unittest.TestCase):
     def test_health_shows_the_reserve(self):
         d = self.make()
         self.assertEqual(d.health()["retract_reserve_mm"], reserve())
+
+
+class PersistedReserveTests(FakeDriverMixin, unittest.TestCase):
+    """A learned reserve survives a plugin restart (stored on the printer's jobs)."""
+
+    def learn(self, d, pull_mm=200.0):
+        """Print 1500 mm, then a pull-back of pull_mm in 5 mm steps; returns the counter."""
+        self.poll(d, "printing", 0, "1A")
+        counter = 0.0
+        for _ in range(6):
+            counter += 250.0
+            self.poll(d, "printing", counter, "1A")
+        left = pull_mm
+        while left > 0:
+            step = min(5.0, left)
+            counter -= step
+            left -= step
+            self.poll(d, "printing", counter, "1A")
+        return counter
+
+    def restart(self, old, **cfg):
+        d2 = self.make(**cfg)
+        d2.jobs, d2.deductions, d2.next_id = old.jobs, old.deductions, old.next_id
+        return d2
+
+    def test_learned_reserve_is_stored_on_the_job_and_used_after_a_restart(self):
+        from creality_cfs.driver import RETRACT_RESERVE_MARGIN
+
+        d = self.make()
+        self.learn(d)
+        learned = 200.0 * RETRACT_RESERVE_MARGIN
+        self.assertAlmostEqual(d.jobs[1]["reserve_mm"], learned, places=1)
+        d2 = self.restart(d)
+        self.assertEqual(d2._reserve_mm, reserve())          # a fresh driver starts from the floor
+        self.poll(d2, "printing", 2000, "1A")                # ...and reads it back when a job opens
+        self.assertAlmostEqual(d2._reserve_mm, learned, places=1)
+
+    def test_it_also_applies_to_the_next_print_after_the_job_has_ended(self):
+        d = self.make()
+        counter = self.learn(d)
+        self.poll(d, "complete", counter, "1A")
+        learned = d._reserve_mm
+        d2 = self.restart(d)
+        self.poll(d2, "printing", 0, "1A")                   # a new print: new job, same printer
+        self.assertAlmostEqual(d2._reserve_mm, learned, places=1)
+
+    def test_a_stored_value_never_lowers_the_configured_floor_and_is_capped(self):
+        from creality_cfs.driver import RETRACT_RESERVE_MAX_MM
+
+        d = self.make(retract_reserve_mm=300)
+        d.jobs[1] = {"filename": "x.gcode", "used_g": {}, "booked_mm": 0.0, "status": "completed", "reserve_mm": 90.0}
+        d.next_id = 2
+        self.poll(d, "printing", 0, "1A")
+        self.assertEqual(d._reserve_mm, 300.0)               # the floor wins over a smaller stored value
+        d2 = self.make()
+        d2.jobs[1] = {"filename": "x.gcode", "used_g": {}, "booked_mm": 0.0, "status": "completed", "reserve_mm": 9999.0}
+        d2.next_id = 2
+        self.poll(d2, "printing", 0, "1A")
+        self.assertEqual(d2._reserve_mm, RETRACT_RESERVE_MAX_MM)
+
+    def test_nothing_stored_leaves_the_floor(self):
+        d = self.make()
+        self.poll(d, "printing", 0, "1A")
+        self.assertEqual(d._reserve_mm, reserve())
 
 
 class AttributionTests(FakeDriverMixin, unittest.TestCase):
