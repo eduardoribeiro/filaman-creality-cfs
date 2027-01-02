@@ -13,12 +13,15 @@
 | `enable_print_jobs` | `true` | Create/complete a FilaMan Print Job per print (needs tracking on) |
 | `retract_reserve_mm` | `120` | Length held back on the feeding CFS tray for the pull-back before a tool change (20-400). The plugin raises it by itself when a printer pulls back more; this value is the floor |
 | `runout_empties_spool` | `false` | When the print pauses because the filament ran out, set the feeding spool's remaining weight to zero (FilaMan then marks it empty). A run-out is always logged and noted on the Print Job; this only controls whether the spool is corrected. Not yet confirmed on hardware |
-| `enable_ws_writeback` | `false` | **Experimental**, untested on real hardware. CFS only; turn on in the printer config to push assigned spools to the touchscreen |
-| `ws_port` | `9999` | |
+| `enable_ws_writeback` | `false` | **Experimental**, untested on real hardware. CFS only; turn on in the printer config to push assigned spools to the touchscreen. A busy printer is tried up to three times; the printer's reply is not checked (its format is unknown) and is only recorded in the debug log |
+| `ws_port` | `9999` | 1–65535 |
 | `poll_interval_seconds` | `5` | 2–60 |
 | `request_timeout_seconds` | `10` | 2–60 |
+| `material_codes` | empty | Names for Creality material codes the plugin does not know, as `code=NAME` pairs separated by commas, for example `01001=PLA, 02001=PETG`. Your entries win over the built-in ones. The built-in map has nine codes; an unknown numeric code is logged once (`unknown material code …`) and shown as the raw code, so please report it |
 | `default_density_g_cm3` | `1.24` | used if the filament has no density |
 | `default_diameter_mm` | `1.75` | used if the filament has no diameter |
+
+Settings that cannot work are rejected when the printer starts, all at once, with the reason in FilaMan's log (for example `ws_port must be between 1 and 65535, got 70000; default_diameter_mm must be greater than 0, got -1.75`): a `moonraker_url` without `http://` or `https://`, without a host or with an invalid port, a number setting that is not a number, and a density or diameter below zero. An empty or zero value still means "use the default", and the poll interval and timeout are still clamped to their minimum.
 
 ## Connection problems
 If Moonraker cannot be reached (printer off, network down, wrong key) the driver retries with a growing delay (the poll interval doubled per failure, at most 30 s) and goes back to the normal interval after the first successful poll. Only the first failure and a change of cause are logged as warnings; repeats stay at debug level. `health()` shows `connected`, `consecutive_failures`, `last_error`, `last_error_at` and `last_success_at`; `last_error` stays after recovery so you can see what went wrong. An HTTP 401/403 is reported as a rejected API key. Extrusion during an outage is not lost: it is booked on the next successful poll, to the slot active at that moment.

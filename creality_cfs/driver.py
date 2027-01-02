@@ -58,6 +58,10 @@ RETRACT_RESERVE_MARGIN = 1.5
 RETRACT_RESERVE_MAX_MM = 400.0
 # A failing poll is retried after poll_interval * 2**failures, capped here.
 BACKOFF_MAX_S = 30
+# Experimental CFS write-back: a few tries with a growing pause, each with its own connect timeout.
+WS_PUSH_ATTEMPTS = 3
+WS_RETRY_DELAY_S = 0.5
+WS_CONNECT_TIMEOUT_S = 4.0
 MAX_ERROR_LEN = 200
 
 
@@ -77,11 +81,41 @@ def _parse_creality_color(raw: Any) -> str:
     return s.upper() if len(s) == 6 else ""
 
 
-def _parse_creality_material(raw: Any) -> str:
+def _parse_creality_material(raw: Any, extra: dict[str, str] | None = None) -> str:
+    """Material name for Creality's code; ``extra`` (the user's own codes) wins over the built-in map."""
     if not raw or str(raw) in ("-1", "None", "none", ""):
         return ""
     code = str(raw).strip()
-    return CREALITY_MATERIAL_MAP.get(code, code)
+    return (extra or {}).get(code) or CREALITY_MATERIAL_MAP.get(code, code)
+
+
+def parse_material_codes(text: Any) -> tuple[dict[str, str], list[str]]:
+    """``"01001=PLA, 02001=PETG"`` -> ({"01001": "PLA", ...}, entries that could not be read)."""
+    codes: dict[str, str] = {}
+    bad: list[str] = []
+    for part in re.split(r"[,;\n]+", str(text or "")):
+        part = part.strip()
+        if not part:
+            continue
+        code, sep, name = part.partition("=")
+        code, name = code.strip(), name.strip()[:32]
+        if not sep or not code or not name:
+            bad.append(part)
+            continue
+        codes[code] = name
+    return codes, bad
+
+
+def _config_number(config: dict[str, Any], key: str, default: float, cast: Any, problems: list[str]) -> Any:
+    """A numeric setting; a value that is not a number is reported and replaced by the default."""
+    raw = config.get(key)
+    if raw is None or raw == "" or raw == 0:   # unset or cleared: the default, as it always was
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        problems.append(f"{key} must be a number, got {raw!r}")
+        return default
 
 
 def _to_number(raw: Any) -> float | None:
@@ -383,11 +417,27 @@ class Driver(BaseDriver):
         # Optional Moonraker API key (sent as X-Api-Key). Never logged or put in health().
         self._api_key = str(config.get("api_key") or "").strip()
         self._enable_ws_writeback = bool(config.get("enable_ws_writeback", False))
-        self._ws_port = int(config.get("ws_port") or 9999)
-        self._poll_interval = max(2, int(config.get("poll_interval_seconds", 5)))
-        self._timeout = max(2, int(config.get("request_timeout_seconds", 10)))
-        self._default_density = float(config.get("default_density_g_cm3") or 1.24)
-        self._default_diameter = float(config.get("default_diameter_mm") or 1.75)
+        # Bad settings never stop the constructor; validate_config() reports them all at once.
+        self._config_problems: list[str] = []
+        problems = self._config_problems
+        self._ws_port = _config_number(config, "ws_port", 9999, lambda v: int(float(v)), problems)
+        if not 1 <= self._ws_port <= 65535:
+            problems.append(f"ws_port must be between 1 and 65535, got {self._ws_port}")
+        self._poll_interval = max(2, _config_number(config, "poll_interval_seconds", 5, lambda v: int(float(v)), problems))
+        self._timeout = max(2, _config_number(config, "request_timeout_seconds", 10, lambda v: int(float(v)), problems))
+        self._default_density = _config_number(config, "default_density_g_cm3", 1.24, float, problems)
+        self._default_diameter = _config_number(config, "default_diameter_mm", 1.75, float, problems)
+        for key, value in (("default_density_g_cm3", self._default_density), ("default_diameter_mm", self._default_diameter)):
+            if not value > 0:
+                problems.append(f"{key} must be greater than 0, got {value}")
+        self._material_codes, bad_codes = parse_material_codes(config.get("material_codes"))
+        if bad_codes:
+            logger.warning(
+                "creality_cfs printer %s: ignoring material_codes entries that are not code=NAME: %s",
+                printer_id,
+                "; ".join(bad_codes),
+            )
+        self._unknown_codes: set[str] = set()
         self._enable_consumption_tracking = bool(config.get("enable_consumption_tracking", True))
         # Off by default: a run-out is always logged and noted on the job, but the spool's
         # weight is only corrected when this is on.
@@ -462,8 +512,33 @@ class Driver(BaseDriver):
         self._reserve_loaded = False   # the learned reserve is read back once per run
 
     def validate_config(self) -> None:
+        problems = list(self._config_problems)
         if not self._moonraker_url.startswith(("http://", "https://")):
             raise ValueError("moonraker_url must start with http:// or https://")
+        try:
+            parsed = urlparse(self._moonraker_url)
+            _ = parsed.port   # raises ValueError for a port that is not a number or out of range
+            if not parsed.hostname:
+                problems.append("moonraker_url has no host name")
+        except ValueError:
+            problems.append("moonraker_url has an invalid port")
+        if problems:
+            raise ValueError("; ".join(problems))
+
+    def _material(self, raw: Any) -> str:
+        """Material name for a Creality code; an unmapped code is shown as is and logged once."""
+        name = _parse_creality_material(raw, self._material_codes)
+        code = str(raw).strip() if raw is not None else ""
+        if name == code and code.isdigit() and len(code) >= 5 and code not in self._unknown_codes:
+            self._unknown_codes.add(code)
+            logger.warning(
+                "creality_cfs printer %s: unknown material code %s, shown as is; name it under "
+                "'Extra material codes' (for example %s=PLA) or report it so it can be added",
+                self.printer_id,
+                code,
+                code,
+            )
+        return name
 
     def _request_headers(self) -> dict[str, str]:
         return {"X-Api-Key": self._api_key} if self._api_key else {}
@@ -935,9 +1010,7 @@ class Driver(BaseDriver):
         if slot is None and self._has_cfs and printing and not self._print_used_cfs:
             # No CFS tray is feeding: the external spool, if one is loaded. Once a tray
             # has fed in this print, a gap is a tool change in progress, not the external spool.
-            if _parse_creality_color(rack.get("color_value")) or _parse_creality_material(
-                rack.get("material_type")
-            ):
+            if _parse_creality_color(rack.get("color_value")) or self._material(rack.get("material_type")):
                 slot = "255-0"
         if slot == TOOLHEAD_SLOT:
             return slot, self._slot_spools.get(TOOLHEAD_STORED_INDEX)
@@ -1534,35 +1607,57 @@ class Driver(BaseDriver):
         }
 
         ws_url = f"ws://{host}:{self._ws_port}/"
-        try:
-            async with self._session.ws_connect(ws_url, timeout=_ws_timeout(5.0)) as ws:
-                await ws.send_str(json.dumps({"ModeCode": "heart_beat"}))
-                try:
-                    await asyncio.wait_for(ws.receive(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
-                await ws.send_str(json.dumps(payload))
-                try:
-                    await asyncio.wait_for(ws.receive(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
+        for attempt in range(1, WS_PUSH_ATTEMPTS + 1):
+            try:
+                replies = await self._ws_push_once(ws_url, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt < WS_PUSH_ATTEMPTS:
+                    logger.debug(
+                        "creality_cfs printer %s WS write-back attempt %d failed: %s",
+                        self.printer_id,
+                        attempt,
+                        exc,
+                    )
+                    await asyncio.sleep(WS_RETRY_DELAY_S * attempt)
+                    continue
+                logger.warning(
+                    "creality_cfs printer %s WS write-back to %s failed after %d attempts: %s",
+                    self.printer_id,
+                    ws_url,
+                    attempt,
+                    exc,
+                )
+                return
             logger.info(
-                "creality_cfs printer %s pushed modifyMaterial to %s (boxId=%s id=%s %s %s)",
+                "creality_cfs printer %s pushed modifyMaterial to %s (boxId=%s id=%s %s %s)%s",
                 self.printer_id,
                 ws_url,
                 box_id,
                 slot_id,
                 details["type"],
                 creality_color,
+                f" after {attempt} attempts" if attempt > 1 else "",
             )
-        except Exception as exc:
-            logger.warning(
-                "creality_cfs printer %s WS write-back to %s failed: %s",
-                self.printer_id,
-                ws_url,
-                exc,
-            )
+            # The printer's reply format is not documented, so it is only recorded (for
+            # learning it from a real run), not checked.
+            logger.debug("creality_cfs printer %s write-back replies: %s", self.printer_id, replies)
+            return
 
+    async def _ws_push_once(self, ws_url: str, payload: dict[str, Any]) -> list[str]:
+        """One connection: heartbeat, then the modifyMaterial request; returns what the printer answered."""
+        assert self._session is not None
+        replies: list[str] = []
+        async with self._session.ws_connect(ws_url, timeout=_ws_timeout(WS_CONNECT_TIMEOUT_S)) as ws:
+            for message in ({"ModeCode": "heart_beat"}, payload):
+                await ws.send_str(json.dumps(message))
+                try:
+                    reply = await asyncio.wait_for(ws.receive(), timeout=1.0)
+                    replies.append(str(getattr(reply, "data", reply))[:200])
+                except asyncio.TimeoutError:
+                    replies.append("(no reply within 1 s)")
+        return replies
     def _rebuild_slots(
         self,
         box: dict[str, Any],
@@ -1593,7 +1688,7 @@ class Driver(BaseDriver):
             ext_idx = "255-0"
             ext_meta = self._slot_meta.get(ext_idx, {})
             ext_color = _parse_creality_color(rack.get("color_value")) or ext_meta.get("color", "")
-            ext_mat = _parse_creality_material(rack.get("material_type")) or ext_meta.get("material", "")
+            ext_mat = self._material(rack.get("material_type")) or ext_meta.get("material", "")
             slots.append(
                 {
                     "slot_index": ext_idx,
@@ -1630,7 +1725,7 @@ class Driver(BaseDriver):
                     raw_color = colors[tray_id] if tray_id < len(colors) else ""
                     raw_mat = materials[tray_id] if tray_id < len(materials) else ""
                     color = _parse_creality_color(raw_color) or meta.get("color", "")
-                    mat = _parse_creality_material(raw_mat) or meta.get("material", "")
+                    mat = self._material(raw_mat) or meta.get("material", "")
                     slots.append(
                         {
                             "slot_index": slot_index,
