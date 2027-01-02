@@ -56,5 +56,8 @@ time. The first release uses `initial_version` from `catalog.json`. A manual run
 ## Roadmap
 See [docs/roadmap.md](docs/roadmap.md). Catalog submission: [SUBMITTING.md](SUBMITTING.md).
 
+## Report an issue or request a feature
+Open an [issue](https://github.com/eduardoribeiro/filaman-creality-cfs/issues/new/choose) and pick the form. A bug report asks for the printer, the filament system and a few log lines, which is what makes it possible to reproduce. In FilaMan, **Admin → Plugins → the ⓘ button** on this plugin has a **Homepage** link to this repository. Problems with FilaMan itself (spools, locations, the web interface) belong in [FilaMan's own tracker](https://github.com/Fire-Devils/filaman-system/issues).
+
 ## License
 MIT

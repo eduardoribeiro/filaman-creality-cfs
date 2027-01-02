@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest something the plugin should do
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! Have a look at the roadmap in `docs/roadmap.md` first, it may already be planned.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the situation or the problem, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like the plugin to do?
+    validations:
+      required: true
+  - type: dropdown
+    id: printer
+    attributes:
+      label: Printer and filament system
+      description: Optional, but many things depend on the model.
+      options:
+        - SparkX i7 (CFS Lite)
+        - K2 (CFS)
+        - K1 / K1C / K1 Max
+        - Hi
+        - Ender-3 V3
+        - Other or not printer specific
+  - type: dropdown
+    id: test
+    attributes:
+      label: Could you try it on your printer?
+      description: Hardware is the bottleneck, so a tester makes a big difference.
+      options:
+        - "Yes, I can test a pre-release"
+        - "Maybe, ask me"
+        - "No, I can only describe it"
